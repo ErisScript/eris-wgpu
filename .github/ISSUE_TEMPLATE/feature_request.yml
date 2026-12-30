@@ -1,0 +1,10 @@
+name: Feature Request / 機能提案
+description: Suggest a WebGPU rendering feature or binding improvement
+labels: ["enhancement", "triage"]
+body:
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal / 提案内容
+    validations:
+      required: true

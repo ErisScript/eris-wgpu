@@ -1,0 +1,24 @@
+name: Bug Report / バグ報告
+description: Report a wgpu-native, shader, ABI, or build issue in eris-wgpu
+labels: ["bug", "triage"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary / 概要
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction / 再現手順
+      render: shell
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: OS
+      options: [Linux, Windows, macOS]
+    validations:
+      required: true
