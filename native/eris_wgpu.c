@@ -2429,6 +2429,7 @@ int32_t eris_wgpu_last_error_u8(int32_t idx) {
 }
 
 /* ---- Window event queue & swapchain blit ---- */
+#if defined(__linux__) || defined(_WIN32)
 static void push_win_event(int32_t type, int32_t a, int32_t b) {
     if (g_event_count >= ERIS_WGPU_MAX_EVENTS) return;
     g_events[g_event_count].type = type;
@@ -2436,6 +2437,7 @@ static void push_win_event(int32_t type, int32_t a, int32_t b) {
     g_events[g_event_count].b = b;
     g_event_count++;
 }
+#endif
 
 int32_t eris_wgpu_window_event_count(void) {
     return g_event_count;
