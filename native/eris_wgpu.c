@@ -7,15 +7,26 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__linux__)
+#include <dlfcn.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include "webgpu/webgpu.h"
 #include "webgpu/wgpu.h"
 
-#define ERIS_WGPU_MAX_IMAGES  256
-#define ERIS_WGPU_MAX_SHADERS 64
-#define ERIS_WGPU_BLEND_COUNT 13
-#define ERIS_WGPU_MAX_PRIMS   512
-#define ERIS_WGPU_MAX_SPANS   256
-#define ERIS_WGPU_MAX_CHARS   4096
+#define ERIS_WGPU_INIT_IMAGES     256
+#define ERIS_WGPU_INIT_SHADERS    64
+#define ERIS_WGPU_BLEND_COUNT     13
+#define ERIS_WGPU_MAX_PRIMS       512
+#define ERIS_WGPU_MAX_SPANS       256
+#define ERIS_WGPU_MAX_CHARS       4096
+#define ERIS_WGPU_MAX_BATCH_QUADS 4096
+#define ERIS_WGPU_MAX_EVENTS      256
 
 typedef struct {
     int32_t in_use;
@@ -25,7 +36,14 @@ typedef struct {
     uint8_t *cpu_rgba;
     WGPUTexture tex;
     WGPUTextureView view;
+    WGPUBindGroup tri_bg[2]; /* 0=nearest, 1=linear */
 } ErisWgpuImage;
+
+typedef struct {
+    int32_t type;
+    int32_t a;
+    int32_t b;
+} ErisWinEvent;
 
 typedef struct {
     float dst_w, dst_h, src_w, src_h;
@@ -91,6 +109,22 @@ typedef struct {
     uint32_t char_start, char_len, pad1, pad2;
 } VecTextSpan;
 
+static const char *BLIT_WGSL =
+"@group(0) @binding(0) var samp: sampler;\n"
+"@group(0) @binding(1) var tex: texture_2d<f32>;\n"
+"struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, };\n"
+"@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {\n"
+"  var pos = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n"
+"  var uv = array<vec2<f32>, 3>(vec2<f32>(0.0, 1.0), vec2<f32>(2.0, 1.0), vec2<f32>(0.0, -1.0));\n"
+"  var out: VsOut;\n"
+"  out.pos = vec4<f32>(pos[vid], 0.0, 1.0);\n"
+"  out.uv = uv[vid];\n"
+"  return out;\n"
+"}\n"
+"@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n"
+"  return textureSample(tex, samp, clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)));\n"
+"}\n";
+
 static WGPUInstance g_instance = NULL;
 static WGPUAdapter g_adapter = NULL;
 static WGPUDevice g_device = NULL;
@@ -124,10 +158,22 @@ static uint32_t *g_tri_indices = NULL;
 static uint32_t g_tri_idx_count = 0;
 static uint32_t g_tri_idx_cap = 0;
 
+static int32_t g_qbatch_dst = 0;
+static int32_t g_qbatch_src = 0;
+static int32_t g_qbatch_blend = 0;
+static int32_t g_qbatch_filter = 0;
+static float g_qbatch_cm[4][4];
+static float g_qbatch_cmt[4];
+static ErisWgpuVertex *g_qbatch_verts = NULL;
+static uint32_t *g_qbatch_indices = NULL;
+static uint32_t g_qbatch_count = 0;
+static uint32_t g_qbatch_cap = 0;
+
 static WGPUBindGroupLayout g_shader_bgl = NULL;
 static WGPUPipelineLayout g_shader_pl = NULL;
 static WGPUBuffer g_shader_ubuf = NULL;
-static ErisWgpuShader g_shaders[ERIS_WGPU_MAX_SHADERS];
+static ErisWgpuShader *g_shaders = NULL;
+static int32_t g_shader_cap = 0;
 
 static float g_cm[4][4] = {
     {1.0f, 0.0f, 0.0f, 0.0f},
@@ -148,8 +194,24 @@ static WGPUBuffer g_vec_chars_buf = NULL;
 static WGPUBuffer g_vec_font_buf = NULL;
 static WGPUBindGroup g_vec_bg = NULL;
 
-static ErisWgpuImage g_images[ERIS_WGPU_MAX_IMAGES];
+static ErisWgpuImage *g_images = NULL;
+static int32_t g_image_cap = 0;
 static char g_adapter_name[256] = "unknown";
+static char g_last_error[1024] = "";
+static int32_t g_draw_call_count = 0;
+
+static WGPUSurface g_surface = NULL;
+static int32_t g_surface_configured = 0;
+static WGPUTextureFormat g_surface_format = WGPUTextureFormat_BGRA8Unorm;
+static WGPUShaderModule g_blit_shader = NULL;
+static WGPUBindGroupLayout g_blit_bgl = NULL;
+static WGPUPipelineLayout g_blit_pl = NULL;
+static WGPURenderPipeline g_blit_pipe = NULL;
+static int32_t g_win_open = 0;
+static int32_t g_win_w = 0;
+static int32_t g_win_h = 0;
+static ErisWinEvent g_events[ERIS_WGPU_MAX_EVENTS];
+static int32_t g_event_count = 0;
 
 static int32_t g_vec_dst = 0;
 static VecPrim g_prims[ERIS_WGPU_MAX_PRIMS];
@@ -374,6 +436,8 @@ static const char *SHADER_PREFIX_WGSL =
 "@group(0) @binding(1) var samp: sampler;\n"
 "@group(0) @binding(2) var tex0: texture_2d<f32>;\n"
 "@group(0) @binding(3) var tex1: texture_2d<f32>;\n"
+"@group(0) @binding(4) var tex2: texture_2d<f32>;\n"
+"@group(0) @binding(5) var tex3: texture_2d<f32>;\n"
 "struct VsIn {\n"
 "  @location(0) dst_pos: vec2<f32>,\n"
 "  @location(1) src_pos: vec2<f32>,\n"
@@ -536,8 +600,35 @@ static uint32_t align256(uint32_t n) {
     return (n + 255u) & ~255u;
 }
 
+static void flush_sprite_batch(void);
+static void flush_vec_batch(void);
+
+static int ensure_image_cap(int32_t min_cap) {
+    if (min_cap <= g_image_cap) return 1;
+    int32_t ncap = g_image_cap == 0 ? ERIS_WGPU_INIT_IMAGES : g_image_cap;
+    while (ncap < min_cap) ncap *= 2;
+    ErisWgpuImage *arr = (ErisWgpuImage *)realloc(g_images, (size_t)ncap * sizeof(ErisWgpuImage));
+    if (!arr) return 0;
+    memset(arr + g_image_cap, 0, (size_t)(ncap - g_image_cap) * sizeof(ErisWgpuImage));
+    g_images = arr;
+    g_image_cap = ncap;
+    return 1;
+}
+
+static int ensure_shader_cap(int32_t min_cap) {
+    if (min_cap <= g_shader_cap) return 1;
+    int32_t ncap = g_shader_cap == 0 ? ERIS_WGPU_INIT_SHADERS : g_shader_cap;
+    while (ncap < min_cap) ncap *= 2;
+    ErisWgpuShader *arr = (ErisWgpuShader *)realloc(g_shaders, (size_t)ncap * sizeof(ErisWgpuShader));
+    if (!arr) return 0;
+    memset(arr + g_shader_cap, 0, (size_t)(ncap - g_shader_cap) * sizeof(ErisWgpuShader));
+    g_shaders = arr;
+    g_shader_cap = ncap;
+    return 1;
+}
+
 static ErisWgpuImage *get_img(int32_t id) {
-    if (id < 1 || id > ERIS_WGPU_MAX_IMAGES) return NULL;
+    if (!g_images || id < 1 || id > g_image_cap) return NULL;
     ErisWgpuImage *img = &g_images[id - 1];
     return img->in_use ? img : NULL;
 }
@@ -565,6 +656,20 @@ static void on_map(WGPUMapAsyncStatus st, WGPUStringView msg, void *u1, void *u2
     (void)msg; (void)u2;
     MapReq *req = (MapReq *)u1;
     req->status = st;
+    req->done = 1;
+}
+
+typedef struct { int done; WGPUErrorType type; } ErrorScopeReq;
+static void on_error_scope(WGPUPopErrorScopeStatus status, WGPUErrorType type, WGPUStringView message, void *u1, void *u2) {
+    (void)status; (void)u2;
+    ErrorScopeReq *req = (ErrorScopeReq *)u1;
+    req->type = type;
+    if (type != WGPUErrorType_NoError && message.data && message.length > 0) {
+        size_t n = message.length;
+        if (n >= sizeof(g_last_error)) n = sizeof(g_last_error) - 1u;
+        memcpy(g_last_error, message.data, n);
+        g_last_error[n] = '\0';
+    }
     req->done = 1;
 }
 
@@ -749,7 +854,7 @@ static WGPURenderPipeline get_tri_pipeline(int32_t blend_mode) {
 }
 
 static ErisWgpuShader *get_shader(int32_t shader_id) {
-    if (shader_id < 1 || shader_id > ERIS_WGPU_MAX_SHADERS) return NULL;
+    if (!g_shaders || shader_id < 1 || shader_id > g_shader_cap) return NULL;
     ErisWgpuShader *sh = &g_shaders[shader_id - 1];
     return sh->in_use ? sh : NULL;
 }
@@ -909,7 +1014,6 @@ int32_t eris_wgpu_init(void) {
 
     memset(g_sprite_pipes, 0, sizeof(g_sprite_pipes));
     memset(g_tri_pipes, 0, sizeof(g_tri_pipes));
-    memset(g_shaders, 0, sizeof(g_shaders));
     if (!get_sprite_pipeline(0) || !get_sprite_pipeline(1) || !get_sprite_pipeline(2)) return -6;
 
     WGPUBufferDescriptor bdesc;
@@ -1115,8 +1219,8 @@ int32_t eris_wgpu_init(void) {
     g_tri_ubuf = wgpuDeviceCreateBuffer(g_device, &bdesc);
     if (!get_tri_pipeline(0)) return -12;
 
-    /* ---- Custom Shader Layout ---- */
-    WGPUBindGroupLayoutEntry cbgle[4];
+    /* ---- Custom Shader Layout (uniform + sampler + tex0..tex3) ---- */
+    WGPUBindGroupLayoutEntry cbgle[6];
     memset(cbgle, 0, sizeof(cbgle));
     cbgle[0].binding = 0;
     cbgle[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
@@ -1124,17 +1228,15 @@ int32_t eris_wgpu_init(void) {
     cbgle[1].binding = 1;
     cbgle[1].visibility = WGPUShaderStage_Fragment;
     cbgle[1].sampler.type = WGPUSamplerBindingType_Filtering;
-    cbgle[2].binding = 2;
-    cbgle[2].visibility = WGPUShaderStage_Fragment;
-    cbgle[2].texture.sampleType = WGPUTextureSampleType_Float;
-    cbgle[2].texture.viewDimension = WGPUTextureViewDimension_2D;
-    cbgle[3].binding = 3;
-    cbgle[3].visibility = WGPUShaderStage_Fragment;
-    cbgle[3].texture.sampleType = WGPUTextureSampleType_Float;
-    cbgle[3].texture.viewDimension = WGPUTextureViewDimension_2D;
+    for (uint32_t ti = 2; ti <= 5; ti++) {
+        cbgle[ti].binding = ti;
+        cbgle[ti].visibility = WGPUShaderStage_Fragment;
+        cbgle[ti].texture.sampleType = WGPUTextureSampleType_Float;
+        cbgle[ti].texture.viewDimension = WGPUTextureViewDimension_2D;
+    }
     WGPUBindGroupLayoutDescriptor cbgld;
     memset(&cbgld, 0, sizeof(cbgld));
-    cbgld.entryCount = 4;
+    cbgld.entryCount = 6;
     cbgld.entries = cbgle;
     g_shader_bgl = wgpuDeviceCreateBindGroupLayout(g_device, &cbgld);
 
@@ -1154,12 +1256,25 @@ int32_t eris_wgpu_init(void) {
 
 void eris_wgpu_shutdown(void) {
     eris_wgpu_flush();
-    for (int32_t i = 1; i <= ERIS_WGPU_MAX_SHADERS; i++) {
+    eris_wgpu_window_close();
+    for (int32_t i = 1; i <= g_shader_cap; i++) {
         eris_wgpu_shader_destroy(i);
     }
-    for (int32_t i = 1; i <= ERIS_WGPU_MAX_IMAGES; i++) {
+    free(g_shaders);
+    g_shaders = NULL;
+    g_shader_cap = 0;
+    for (int32_t i = 1; i <= g_image_cap; i++) {
         eris_wgpu_image_destroy(i);
     }
+    free(g_images);
+    g_images = NULL;
+    g_image_cap = 0;
+    free(g_qbatch_verts);
+    g_qbatch_verts = NULL;
+    free(g_qbatch_indices);
+    g_qbatch_indices = NULL;
+    g_qbatch_count = 0; g_qbatch_cap = 0; g_qbatch_dst = 0; g_qbatch_src = 0;
+
     free(g_read_rgba);
     g_read_rgba = NULL; g_read_len = 0; g_read_cap = 0;
     free(g_tri_verts);
@@ -1231,11 +1346,15 @@ int32_t eris_wgpu_image_create(int32_t width, int32_t height) {
         if (eris_wgpu_init() != 0) return -1;
     }
     if (width <= 0 || height <= 0) return -2;
-    int slot = -1;
-    for (int i = 0; i < ERIS_WGPU_MAX_IMAGES; i++) {
+    int32_t slot = -1;
+    for (int32_t i = 0; i < g_image_cap; i++) {
         if (!g_images[i].in_use) { slot = i; break; }
     }
-    if (slot < 0) return -3;
+    if (slot < 0) {
+        int32_t old_cap = g_image_cap;
+        if (!ensure_image_cap(old_cap == 0 ? ERIS_WGPU_INIT_IMAGES : old_cap * 2)) return -3;
+        slot = old_cap;
+    }
 
     size_t sz = (size_t)width * (size_t)height * 4u;
     uint8_t *cpu = (uint8_t *)calloc(sz, 1);
@@ -1266,6 +1385,7 @@ int32_t eris_wgpu_image_create(int32_t width, int32_t height) {
     WGPUTextureView view = wgpuTextureCreateView(tex, &tvd);
     if (!view) { wgpuTextureRelease(tex); free(cpu); return -6; }
 
+    memset(&g_images[slot], 0, sizeof(ErisWgpuImage));
     g_images[slot].in_use = 1;
     g_images[slot].width = width;
     g_images[slot].height = height;
@@ -1282,7 +1402,10 @@ int32_t eris_wgpu_image_create(int32_t width, int32_t height) {
 void eris_wgpu_image_destroy(int32_t id) {
     ErisWgpuImage *img = get_img(id);
     if (!img) return;
-    if (g_vec_dst == id) eris_wgpu_flush();
+    if (g_qbatch_count > 0 && (g_qbatch_dst == id || g_qbatch_src == id)) flush_sprite_batch();
+    if (g_vec_dst == id) flush_vec_batch();
+    if (img->tri_bg[0]) wgpuBindGroupRelease(img->tri_bg[0]);
+    if (img->tri_bg[1]) wgpuBindGroupRelease(img->tri_bg[1]);
     if (img->view) wgpuTextureViewRelease(img->view);
     if (img->tex) wgpuTextureRelease(img->tex);
     free(img->cpu_rgba);
@@ -1299,7 +1422,7 @@ int32_t eris_wgpu_image_height(int32_t id) {
     return img ? img->height : 0;
 }
 
-void eris_wgpu_flush(void) {
+static void flush_vec_batch(void) {
     if (!g_device || g_vec_dst == 0 || (g_prim_count == 0 && g_span_count == 0)) {
         g_prim_count = 0;
         g_span_count = 0;
@@ -1347,6 +1470,7 @@ void eris_wgpu_flush(void) {
     wgpuRenderPassEncoderSetPipeline(pass, g_vec_pipe);
     wgpuRenderPassEncoderSetBindGroup(pass, 0, g_vec_bg, 0, NULL);
     wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+    g_draw_call_count++;
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
 
@@ -1361,9 +1485,14 @@ void eris_wgpu_flush(void) {
     g_vec_dst = 0;
 }
 
+void eris_wgpu_flush(void) {
+    if (g_qbatch_count > 0) flush_sprite_batch();
+    if (g_vec_dst != 0 || g_prim_count > 0 || g_span_count > 0) flush_vec_batch();
+}
+
 static void ensure_vec_dst(int32_t dst_id) {
     if (g_vec_dst != 0 && g_vec_dst != dst_id) {
-        eris_wgpu_flush();
+        flush_vec_batch();
     }
     g_vec_dst = dst_id;
 }
@@ -1371,10 +1500,11 @@ static void ensure_vec_dst(int32_t dst_id) {
 void eris_wgpu_image_clear(int32_t id, double r, double g, double b, double a) {
     ErisWgpuImage *img = get_img(id);
     if (!img || !g_device) return;
+    if (g_qbatch_count > 0) flush_sprite_batch();
     if (g_vec_dst == id) {
         g_prim_count = 0; g_span_count = 0; g_char_count = 0; g_vec_dst = 0;
     } else if (g_vec_dst != 0) {
-        eris_wgpu_flush();
+        flush_vec_batch();
     }
     img->dirty = 0;
     if (img->cpu_rgba) {
@@ -1436,6 +1566,7 @@ void eris_wgpu_image_set_pixel(int32_t id, int32_t x, int32_t y, int32_t r, int3
 void eris_wgpu_image_upload(int32_t id) {
     ErisWgpuImage *img = get_img(id);
     if (!img || !g_queue || !img->dirty) return;
+    if (g_qbatch_count > 0 && (g_qbatch_dst == id || g_qbatch_src == id)) flush_sprite_batch();
     WGPUTexelCopyTextureInfo dst;
     memset(&dst, 0, sizeof(dst));
     dst.texture = img->tex;
@@ -1475,6 +1606,162 @@ void eris_wgpu_colorm_set_row(int32_t row, double c0, double c1, double c2, doub
     g_cmt[row] = (float)c4;
 }
 
+static int upload_verts_indices(const ErisWgpuVertex *verts, uint32_t vcount, const uint32_t *indices, uint32_t icount) {
+    if (vcount == 0 || icount == 0) return 0;
+    uint64_t vbytes = (uint64_t)vcount * sizeof(ErisWgpuVertex);
+    uint64_t ibytes = (uint64_t)icount * sizeof(uint32_t);
+    uint64_t v_aligned = (vbytes + 15u) & ~15u;
+    uint64_t i_aligned = (ibytes + 15u) & ~15u;
+
+    if (!g_tri_vbuf || g_tri_vbuf_cap < v_aligned) {
+        if (g_tri_vbuf) wgpuBufferRelease(g_tri_vbuf);
+        uint64_t cap = v_aligned < 4096u ? 4096u : v_aligned * 2u;
+        WGPUBufferDescriptor bd;
+        memset(&bd, 0, sizeof(bd));
+        bd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
+        bd.size = cap;
+        g_tri_vbuf = wgpuDeviceCreateBuffer(g_device, &bd);
+        g_tri_vbuf_cap = g_tri_vbuf ? cap : 0;
+    }
+    if (!g_tri_ibuf || g_tri_ibuf_cap < i_aligned) {
+        if (g_tri_ibuf) wgpuBufferRelease(g_tri_ibuf);
+        uint64_t cap = i_aligned < 4096u ? 4096u : i_aligned * 2u;
+        WGPUBufferDescriptor bd;
+        memset(&bd, 0, sizeof(bd));
+        bd.usage = WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst;
+        bd.size = cap;
+        g_tri_ibuf = wgpuDeviceCreateBuffer(g_device, &bd);
+        g_tri_ibuf_cap = g_tri_ibuf ? cap : 0;
+    }
+    if (!g_tri_vbuf || !g_tri_ibuf) return 0;
+    wgpuQueueWriteBuffer(g_queue, g_tri_vbuf, 0, verts, (size_t)vbytes);
+    wgpuQueueWriteBuffer(g_queue, g_tri_ibuf, 0, indices, (size_t)ibytes);
+    return 1;
+}
+
+static int upload_tri_buffers(void) {
+    return upload_verts_indices(g_tri_verts, g_tri_vert_count, g_tri_indices, g_tri_idx_count);
+}
+
+static WGPUBindGroup get_tri_bindgroup(ErisWgpuImage *src, int32_t filter_mode) {
+    int fi = (filter_mode == 1) ? 1 : 0;
+    if (src->tri_bg[fi]) return src->tri_bg[fi];
+
+    WGPUBindGroupEntry bge[3];
+    memset(bge, 0, sizeof(bge));
+    bge[0].binding = 0;
+    bge[0].buffer = g_tri_ubuf;
+    bge[0].offset = 0;
+    bge[0].size = sizeof(TriUniform);
+    bge[1].binding = 1;
+    bge[1].sampler = fi ? g_sampler_linear : g_sampler_nearest;
+    bge[2].binding = 2;
+    bge[2].textureView = src->view;
+
+    WGPUBindGroupDescriptor bgd;
+    memset(&bgd, 0, sizeof(bgd));
+    bgd.layout = g_tri_bgl;
+    bgd.entryCount = 3;
+    bgd.entries = bge;
+    src->tri_bg[fi] = wgpuDeviceCreateBindGroup(g_device, &bgd);
+    return src->tri_bg[fi];
+}
+
+static void flush_sprite_batch(void) {
+    if (g_qbatch_count == 0) {
+        g_qbatch_dst = 0;
+        g_qbatch_src = 0;
+        return;
+    }
+    int32_t dst_id = g_qbatch_dst;
+    int32_t src_id = g_qbatch_src;
+    uint32_t qcount = g_qbatch_count;
+    g_qbatch_count = 0;
+    g_qbatch_dst = 0;
+    g_qbatch_src = 0;
+
+    if (!g_device) return;
+    ErisWgpuImage *dst = get_img(dst_id);
+    ErisWgpuImage *src = get_img(src_id);
+    if (!dst || !src) return;
+    if (src->dirty) eris_wgpu_image_upload(src_id);
+    if (dst->dirty) eris_wgpu_image_upload(dst_id);
+
+    uint32_t vcount = qcount * 4u;
+    uint32_t icount = qcount * 6u;
+    if (!upload_verts_indices(g_qbatch_verts, vcount, g_qbatch_indices, icount)) return;
+
+    TriUniform tu;
+    memset(&tu, 0, sizeof(tu));
+    tu.dst_w = (float)dst->width;
+    tu.dst_h = (float)dst->height;
+    tu.src_w = (float)src->width;
+    tu.src_h = (float)src->height;
+    tu.address_mode = 2.0f; /* ClampToEdge */
+    tu.use_tex = 1.0f;
+    memcpy(tu.cm0, g_qbatch_cm[0], sizeof(float) * 4);
+    memcpy(tu.cm1, g_qbatch_cm[1], sizeof(float) * 4);
+    memcpy(tu.cm2, g_qbatch_cm[2], sizeof(float) * 4);
+    memcpy(tu.cm3, g_qbatch_cm[3], sizeof(float) * 4);
+    memcpy(tu.cmt, g_qbatch_cmt, sizeof(float) * 4);
+    wgpuQueueWriteBuffer(g_queue, g_tri_ubuf, 0, &tu, sizeof(tu));
+
+    WGPUBindGroup bg = get_tri_bindgroup(src, g_qbatch_filter);
+    WGPURenderPipeline pipe = get_tri_pipeline(g_qbatch_blend);
+    if (!bg || !pipe) return;
+
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
+    WGPURenderPassColorAttachment att;
+    memset(&att, 0, sizeof(att));
+    att.view = dst->view;
+    att.loadOp = WGPULoadOp_Load;
+    att.storeOp = WGPUStoreOp_Store;
+    att.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+    WGPURenderPassDescriptor rpd;
+    memset(&rpd, 0, sizeof(rpd));
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &att;
+
+    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(pass, pipe);
+    wgpuRenderPassEncoderSetBindGroup(pass, 0, bg, 0, NULL);
+    wgpuRenderPassEncoderSetVertexBuffer(pass, 0, g_tri_vbuf, 0, (uint64_t)vcount * sizeof(ErisWgpuVertex));
+    wgpuRenderPassEncoderSetIndexBuffer(pass, g_tri_ibuf, WGPUIndexFormat_Uint32, 0, (uint64_t)icount * sizeof(uint32_t));
+    wgpuRenderPassEncoderDrawIndexed(pass, icount, 1, 0, 0, 0);
+    g_draw_call_count++;
+    wgpuRenderPassEncoderEnd(pass);
+    wgpuRenderPassEncoderRelease(pass);
+
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, NULL);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(g_queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+}
+
+static int cm_matches_qbatch(const float cm0[4], const float cm1[4], const float cm2[4], const float cm3[4], const float cmt[4]) {
+    return memcmp(g_qbatch_cm[0], cm0, sizeof(float) * 4) == 0 &&
+           memcmp(g_qbatch_cm[1], cm1, sizeof(float) * 4) == 0 &&
+           memcmp(g_qbatch_cm[2], cm2, sizeof(float) * 4) == 0 &&
+           memcmp(g_qbatch_cm[3], cm3, sizeof(float) * 4) == 0 &&
+           memcmp(g_qbatch_cmt, cmt, sizeof(float) * 4) == 0;
+}
+
+static int ensure_qbatch_cap(uint32_t need_quads) {
+    if (need_quads <= g_qbatch_cap) return 1;
+    uint32_t ncap = g_qbatch_cap == 0 ? 64u : g_qbatch_cap * 2u;
+    while (ncap < need_quads && ncap < ERIS_WGPU_MAX_BATCH_QUADS) ncap *= 2u;
+    if (ncap > ERIS_WGPU_MAX_BATCH_QUADS) ncap = ERIS_WGPU_MAX_BATCH_QUADS;
+    if (ncap < need_quads) return 0;
+    ErisWgpuVertex *nv = (ErisWgpuVertex *)realloc(g_qbatch_verts, (size_t)ncap * 4u * sizeof(ErisWgpuVertex));
+    if (!nv) return 0;
+    g_qbatch_verts = nv;
+    uint32_t *ni = (uint32_t *)realloc(g_qbatch_indices, (size_t)ncap * 6u * sizeof(uint32_t));
+    if (!ni) return 0;
+    g_qbatch_indices = ni;
+    g_qbatch_cap = ncap;
+    return 1;
+}
+
 static void draw_image_internal(
     int32_t dst_id, int32_t src_id,
     double sx, double sy, double sw, double sh,
@@ -1487,75 +1774,63 @@ static void draw_image_internal(
     ErisWgpuImage *dst = get_img(dst_id);
     ErisWgpuImage *src = get_img(src_id);
     if (!dst || !src || !g_device) return;
-    eris_wgpu_flush();
-    if (src->dirty) eris_wgpu_image_upload(src_id);
-    if (dst->dirty) eris_wgpu_image_upload(dst_id);
+    if (g_vec_dst != 0) flush_vec_batch();
+    if (src->dirty) {
+        if (g_qbatch_count > 0) flush_sprite_batch();
+        eris_wgpu_image_upload(src_id);
+    }
+    if (dst->dirty) {
+        if (g_qbatch_count > 0) flush_sprite_batch();
+        eris_wgpu_image_upload(dst_id);
+    }
 
-    SpriteUniform u;
-    memset(&u, 0, sizeof(u));
-    u.dst_w = (float)dst->width;
-    u.dst_h = (float)dst->height;
-    u.src_w = (float)src->width;
-    u.src_h = (float)src->height;
-    u.sx = (float)sx;
-    u.sy = (float)sy;
-    u.sw = (float)sw;
-    u.sh = (float)sh;
-    u.m00 = (float)m00; u.m01 = (float)m01; u.m02 = (float)m02;
-    u.m10 = (float)m10; u.m11 = (float)m11; u.m12 = (float)m12;
-    memcpy(u.cm0, cm0, sizeof(float) * 4);
-    memcpy(u.cm1, cm1, sizeof(float) * 4);
-    memcpy(u.cm2, cm2, sizeof(float) * 4);
-    memcpy(u.cm3, cm3, sizeof(float) * 4);
-    memcpy(u.cmt, cmt, sizeof(float) * 4);
-    wgpuQueueWriteBuffer(g_queue, g_sprite_ubuf, 0, &u, sizeof(u));
+    int32_t bm = clamp_blend(blend_mode);
+    int32_t fm = (filter_mode == 1) ? 1 : 0;
 
-    WGPUBindGroupEntry bge[3];
-    memset(bge, 0, sizeof(bge));
-    bge[0].binding = 0;
-    bge[0].buffer = g_sprite_ubuf;
-    bge[0].offset = 0;
-    bge[0].size = sizeof(SpriteUniform);
-    bge[1].binding = 1;
-    bge[1].sampler = (filter_mode == 1) ? g_sampler_linear : g_sampler_nearest;
-    bge[2].binding = 2;
-    bge[2].textureView = src->view;
+    if (g_qbatch_count > 0 &&
+        (g_qbatch_dst != dst_id || g_qbatch_src != src_id ||
+         g_qbatch_blend != bm || g_qbatch_filter != fm ||
+         g_qbatch_count >= ERIS_WGPU_MAX_BATCH_QUADS ||
+         !cm_matches_qbatch(cm0, cm1, cm2, cm3, cmt))) {
+        flush_sprite_batch();
+    }
 
-    WGPUBindGroupDescriptor bgd;
-    memset(&bgd, 0, sizeof(bgd));
-    bgd.layout = g_sprite_bgl;
-    bgd.entryCount = 3;
-    bgd.entries = bge;
-    WGPUBindGroup bg = wgpuDeviceCreateBindGroup(g_device, &bgd);
+    if (!ensure_qbatch_cap(g_qbatch_count + 1u)) return;
 
-    WGPURenderPipeline pipe = get_sprite_pipeline(blend_mode);
-    if (!pipe) { wgpuBindGroupRelease(bg); return; }
+    if (g_qbatch_count == 0) {
+        g_qbatch_dst = dst_id;
+        g_qbatch_src = src_id;
+        g_qbatch_blend = bm;
+        g_qbatch_filter = fm;
+        memcpy(g_qbatch_cm[0], cm0, sizeof(float) * 4);
+        memcpy(g_qbatch_cm[1], cm1, sizeof(float) * 4);
+        memcpy(g_qbatch_cm[2], cm2, sizeof(float) * 4);
+        memcpy(g_qbatch_cm[3], cm3, sizeof(float) * 4);
+        memcpy(g_qbatch_cmt, cmt, sizeof(float) * 4);
+    }
 
-    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
-    WGPURenderPassColorAttachment att;
-    memset(&att, 0, sizeof(att));
-    att.view = dst->view;
-    att.loadOp = WGPULoadOp_Load;
-    att.storeOp = WGPUStoreOp_Store;
-    att.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+    float lx[4] = {0.0f, (float)sw, (float)sw, 0.0f};
+    float ly[4] = {0.0f, 0.0f, (float)sh, (float)sh};
+    float u[4] = {(float)sx, (float)(sx + sw), (float)(sx + sw), (float)sx};
+    float v[4] = {(float)sy, (float)sy, (float)(sy + sh), (float)(sy + sh)};
+    uint32_t base_v = g_qbatch_count * 4u;
+    uint32_t base_i = g_qbatch_count * 6u;
 
-    WGPURenderPassDescriptor rpd;
-    memset(&rpd, 0, sizeof(rpd));
-    rpd.colorAttachmentCount = 1;
-    rpd.colorAttachments = &att;
-
-    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
-    wgpuRenderPassEncoderSetPipeline(pass, pipe);
-    wgpuRenderPassEncoderSetBindGroup(pass, 0, bg, 0, NULL);
-    wgpuRenderPassEncoderDraw(pass, 6, 1, 0, 0);
-    wgpuRenderPassEncoderEnd(pass);
-    wgpuRenderPassEncoderRelease(pass);
-
-    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, NULL);
-    wgpuCommandEncoderRelease(enc);
-    wgpuQueueSubmit(g_queue, 1, &cmd);
-    wgpuCommandBufferRelease(cmd);
-    wgpuBindGroupRelease(bg);
+    for (int i = 0; i < 4; i++) {
+        ErisWgpuVertex *vt = &g_qbatch_verts[base_v + (uint32_t)i];
+        vt->dst_x = (float)(m00 * lx[i] + m01 * ly[i] + m02);
+        vt->dst_y = (float)(m10 * lx[i] + m11 * ly[i] + m12);
+        vt->src_x = u[i];
+        vt->src_y = v[i];
+        vt->r = 1.0f; vt->g = 1.0f; vt->b = 1.0f; vt->a = 1.0f;
+    }
+    g_qbatch_indices[base_i + 0u] = base_v + 0u;
+    g_qbatch_indices[base_i + 1u] = base_v + 1u;
+    g_qbatch_indices[base_i + 2u] = base_v + 2u;
+    g_qbatch_indices[base_i + 3u] = base_v + 0u;
+    g_qbatch_indices[base_i + 4u] = base_v + 2u;
+    g_qbatch_indices[base_i + 5u] = base_v + 3u;
+    g_qbatch_count++;
 }
 
 void eris_wgpu_draw_image(
@@ -1582,39 +1857,6 @@ void eris_wgpu_draw_image_cm(
     int32_t blend_mode, int32_t filter_mode
 ) {
     draw_image_internal(dst_id, src_id, sx, sy, sw, sh, m00, m01, m02, m10, m11, m12, g_cm[0], g_cm[1], g_cm[2], g_cm[3], g_cmt, blend_mode, filter_mode);
-}
-
-static int upload_tri_buffers(void) {
-    if (g_tri_vert_count == 0 || g_tri_idx_count == 0) return 0;
-    uint64_t vbytes = (uint64_t)g_tri_vert_count * sizeof(ErisWgpuVertex);
-    uint64_t ibytes = (uint64_t)g_tri_idx_count * sizeof(uint32_t);
-    uint64_t v_aligned = (vbytes + 15u) & ~15u;
-    uint64_t i_aligned = (ibytes + 15u) & ~15u;
-
-    if (!g_tri_vbuf || g_tri_vbuf_cap < v_aligned) {
-        if (g_tri_vbuf) wgpuBufferRelease(g_tri_vbuf);
-        uint64_t cap = v_aligned < 4096u ? 4096u : v_aligned * 2u;
-        WGPUBufferDescriptor bd;
-        memset(&bd, 0, sizeof(bd));
-        bd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
-        bd.size = cap;
-        g_tri_vbuf = wgpuDeviceCreateBuffer(g_device, &bd);
-        g_tri_vbuf_cap = g_tri_vbuf ? cap : 0;
-    }
-    if (!g_tri_ibuf || g_tri_ibuf_cap < i_aligned) {
-        if (g_tri_ibuf) wgpuBufferRelease(g_tri_ibuf);
-        uint64_t cap = i_aligned < 4096u ? 4096u : i_aligned * 2u;
-        WGPUBufferDescriptor bd;
-        memset(&bd, 0, sizeof(bd));
-        bd.usage = WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst;
-        bd.size = cap;
-        g_tri_ibuf = wgpuDeviceCreateBuffer(g_device, &bd);
-        g_tri_ibuf_cap = g_tri_ibuf ? cap : 0;
-    }
-    if (!g_tri_vbuf || !g_tri_ibuf) return 0;
-    wgpuQueueWriteBuffer(g_queue, g_tri_vbuf, 0, g_tri_verts, (size_t)vbytes);
-    wgpuQueueWriteBuffer(g_queue, g_tri_ibuf, 0, g_tri_indices, (size_t)ibytes);
-    return 1;
 }
 
 void eris_wgpu_tri_begin(void) {
@@ -1689,26 +1931,31 @@ void eris_wgpu_tri_draw(
     }
     wgpuQueueWriteBuffer(g_queue, g_tri_ubuf, 0, &tu, sizeof(tu));
 
-    WGPUBindGroupEntry bge[3];
-    memset(bge, 0, sizeof(bge));
-    bge[0].binding = 0;
-    bge[0].buffer = g_tri_ubuf;
-    bge[0].offset = 0;
-    bge[0].size = sizeof(TriUniform);
-    bge[1].binding = 1;
-    bge[1].sampler = (filter_mode == 1) ? g_sampler_linear : g_sampler_nearest;
-    bge[2].binding = 2;
-    bge[2].textureView = src ? src->view : g_white_view;
-
-    WGPUBindGroupDescriptor bgd;
-    memset(&bgd, 0, sizeof(bgd));
-    bgd.layout = g_tri_bgl;
-    bgd.entryCount = 3;
-    bgd.entries = bge;
-    WGPUBindGroup bg = wgpuDeviceCreateBindGroup(g_device, &bgd);
-
+    WGPUBindGroup cached_bg = NULL;
+    WGPUBindGroup temp_bg = NULL;
+    if (src) {
+        cached_bg = get_tri_bindgroup(src, filter_mode);
+    } else {
+        WGPUBindGroupEntry bge[3];
+        memset(bge, 0, sizeof(bge));
+        bge[0].binding = 0;
+        bge[0].buffer = g_tri_ubuf;
+        bge[0].offset = 0;
+        bge[0].size = sizeof(TriUniform);
+        bge[1].binding = 1;
+        bge[1].sampler = (filter_mode == 1) ? g_sampler_linear : g_sampler_nearest;
+        bge[2].binding = 2;
+        bge[2].textureView = g_white_view;
+        WGPUBindGroupDescriptor bgd;
+        memset(&bgd, 0, sizeof(bgd));
+        bgd.layout = g_tri_bgl;
+        bgd.entryCount = 3;
+        bgd.entries = bge;
+        temp_bg = wgpuDeviceCreateBindGroup(g_device, &bgd);
+    }
+    WGPUBindGroup bg = cached_bg ? cached_bg : temp_bg;
     WGPURenderPipeline pipe = get_tri_pipeline(blend_mode);
-    if (!pipe) { wgpuBindGroupRelease(bg); return; }
+    if (!pipe || !bg) { if (temp_bg) wgpuBindGroupRelease(temp_bg); return; }
 
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
     WGPURenderPassColorAttachment att;
@@ -1728,6 +1975,7 @@ void eris_wgpu_tri_draw(
     wgpuRenderPassEncoderSetVertexBuffer(pass, 0, g_tri_vbuf, 0, (uint64_t)g_tri_vert_count * sizeof(ErisWgpuVertex));
     wgpuRenderPassEncoderSetIndexBuffer(pass, g_tri_ibuf, WGPUIndexFormat_Uint32, 0, (uint64_t)g_tri_idx_count * sizeof(uint32_t));
     wgpuRenderPassEncoderDrawIndexed(pass, g_tri_idx_count, 1, 0, 0, 0);
+    g_draw_call_count++;
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
 
@@ -1735,7 +1983,7 @@ void eris_wgpu_tri_draw(
     wgpuCommandEncoderRelease(enc);
     wgpuQueueSubmit(g_queue, 1, &cmd);
     wgpuCommandBufferRelease(cmd);
-    wgpuBindGroupRelease(bg);
+    if (temp_bg) wgpuBindGroupRelease(temp_bg);
 }
 
 int32_t eris_wgpu_shader_create(const char *wgsl_body) {
@@ -1743,11 +1991,15 @@ int32_t eris_wgpu_shader_create(const char *wgsl_body) {
         if (eris_wgpu_init() != 0) return -1;
     }
     if (!wgsl_body || wgsl_body[0] == '\0') return -2;
-    int slot = -1;
-    for (int i = 0; i < ERIS_WGPU_MAX_SHADERS; i++) {
+    int32_t slot = -1;
+    for (int32_t i = 0; i < g_shader_cap; i++) {
         if (!g_shaders[i].in_use) { slot = i; break; }
     }
-    if (slot < 0) return -3;
+    if (slot < 0) {
+        int32_t old_cap = g_shader_cap;
+        if (!ensure_shader_cap(old_cap == 0 ? ERIS_WGPU_INIT_SHADERS : old_cap * 2)) return -3;
+        slot = old_cap;
+    }
 
     size_t lp = strlen(SHADER_PREFIX_WGSL);
     size_t lb = strlen(wgsl_body);
@@ -1759,6 +2011,11 @@ int32_t eris_wgpu_shader_create(const char *wgsl_body) {
     memcpy(full + lp + lb, SHADER_SUFFIX_WGSL, ls);
     full[lp + lb + ls] = '\0';
 
+    g_last_error[0] = '\0';
+    ErrorScopeReq es;
+    memset(&es, 0, sizeof(es));
+    wgpuDevicePushErrorScope(g_device, WGPUErrorFilter_Validation);
+
     WGPUShaderSourceWGSL src_wgsl;
     memset(&src_wgsl, 0, sizeof(src_wgsl));
     src_wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
@@ -1769,6 +2026,19 @@ int32_t eris_wgpu_shader_create(const char *wgsl_body) {
     smd.label = sv("eris_wgpu_custom_shader");
     WGPUShaderModule mod = wgpuDeviceCreateShaderModule(g_device, &smd);
     free(full);
+
+    WGPUPopErrorScopeCallbackInfo pcb;
+    memset(&pcb, 0, sizeof(pcb));
+    pcb.mode = WGPUCallbackMode_AllowSpontaneous;
+    pcb.callback = on_error_scope;
+    pcb.userdata1 = &es;
+    wgpuDevicePopErrorScope(g_device, pcb);
+    wgpuDevicePoll(g_device, true, NULL);
+
+    if (es.done && es.type != WGPUErrorType_NoError) {
+        if (mod) wgpuShaderModuleRelease(mod);
+        return -6;
+    }
     if (!mod) return -5;
 
     memset(&g_shaders[slot], 0, sizeof(ErisWgpuShader));
@@ -1797,10 +2067,10 @@ void eris_wgpu_shader_set_vec4(int32_t shader_id, int32_t slot, double x, double
     sh->u[slot][3] = (float)w;
 }
 
-void eris_wgpu_draw_rect_shader(
+void eris_wgpu_draw_rect_shader4(
     int32_t dst_id, int32_t shader_id,
     double w, double h,
-    int32_t src0_id, int32_t src1_id,
+    int32_t src0_id, int32_t src1_id, int32_t src2_id, int32_t src3_id,
     double m00, double m01, double m02,
     double m10, double m11, double m12,
     int32_t blend_mode, int32_t filter_mode
@@ -1810,9 +2080,13 @@ void eris_wgpu_draw_rect_shader(
     if (!dst || !sh || !g_device) return;
     ErisWgpuImage *s0 = (src0_id > 0 && src0_id != dst_id) ? get_img(src0_id) : NULL;
     ErisWgpuImage *s1 = (src1_id > 0 && src1_id != dst_id) ? get_img(src1_id) : NULL;
+    ErisWgpuImage *s2 = (src2_id > 0 && src2_id != dst_id) ? get_img(src2_id) : NULL;
+    ErisWgpuImage *s3 = (src3_id > 0 && src3_id != dst_id) ? get_img(src3_id) : NULL;
     eris_wgpu_flush();
     if (s0 && s0->dirty) eris_wgpu_image_upload(src0_id);
     if (s1 && s1->dirty) eris_wgpu_image_upload(src1_id);
+    if (s2 && s2->dirty) eris_wgpu_image_upload(src2_id);
+    if (s3 && s3->dirty) eris_wgpu_image_upload(src3_id);
     if (dst->dirty) eris_wgpu_image_upload(dst_id);
 
     ShaderUniforms su;
@@ -1830,16 +2104,18 @@ void eris_wgpu_draw_rect_shader(
     memcpy(su.u, sh->u, sizeof(su.u));
     wgpuQueueWriteBuffer(g_queue, g_shader_ubuf, 0, &su, sizeof(su));
 
-    WGPUBindGroupEntry bge[4];
+    WGPUBindGroupEntry bge[6];
     memset(bge, 0, sizeof(bge));
     bge[0].binding = 0; bge[0].buffer = g_shader_ubuf; bge[0].size = sizeof(ShaderUniforms);
     bge[1].binding = 1; bge[1].sampler = (filter_mode == 1) ? g_sampler_linear : g_sampler_nearest;
     bge[2].binding = 2; bge[2].textureView = s0 ? s0->view : g_white_view;
     bge[3].binding = 3; bge[3].textureView = s1 ? s1->view : g_white_view;
+    bge[4].binding = 4; bge[4].textureView = s2 ? s2->view : g_white_view;
+    bge[5].binding = 5; bge[5].textureView = s3 ? s3->view : g_white_view;
     WGPUBindGroupDescriptor bgd;
     memset(&bgd, 0, sizeof(bgd));
     bgd.layout = g_shader_bgl;
-    bgd.entryCount = 4;
+    bgd.entryCount = 6;
     bgd.entries = bge;
     WGPUBindGroup bg = wgpuDeviceCreateBindGroup(g_device, &bgd);
 
@@ -1862,6 +2138,7 @@ void eris_wgpu_draw_rect_shader(
     wgpuRenderPassEncoderSetPipeline(pass, pipe);
     wgpuRenderPassEncoderSetBindGroup(pass, 0, bg, 0, NULL);
     wgpuRenderPassEncoderDraw(pass, 6, 1, 0, 0);
+    g_draw_call_count++;
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
 
@@ -1872,9 +2149,20 @@ void eris_wgpu_draw_rect_shader(
     wgpuBindGroupRelease(bg);
 }
 
-void eris_wgpu_draw_triangles_shader(
+void eris_wgpu_draw_rect_shader(
     int32_t dst_id, int32_t shader_id,
+    double w, double h,
     int32_t src0_id, int32_t src1_id,
+    double m00, double m01, double m02,
+    double m10, double m11, double m12,
+    int32_t blend_mode, int32_t filter_mode
+) {
+    eris_wgpu_draw_rect_shader4(dst_id, shader_id, w, h, src0_id, src1_id, 0, 0, m00, m01, m02, m10, m11, m12, blend_mode, filter_mode);
+}
+
+void eris_wgpu_draw_triangles_shader4(
+    int32_t dst_id, int32_t shader_id,
+    int32_t src0_id, int32_t src1_id, int32_t src2_id, int32_t src3_id,
     int32_t blend_mode, int32_t filter_mode
 ) {
     ErisWgpuImage *dst = get_img(dst_id);
@@ -1882,9 +2170,13 @@ void eris_wgpu_draw_triangles_shader(
     if (!dst || !sh || !g_device || g_tri_vert_count == 0 || g_tri_idx_count == 0) return;
     ErisWgpuImage *s0 = (src0_id > 0 && src0_id != dst_id) ? get_img(src0_id) : NULL;
     ErisWgpuImage *s1 = (src1_id > 0 && src1_id != dst_id) ? get_img(src1_id) : NULL;
+    ErisWgpuImage *s2 = (src2_id > 0 && src2_id != dst_id) ? get_img(src2_id) : NULL;
+    ErisWgpuImage *s3 = (src3_id > 0 && src3_id != dst_id) ? get_img(src3_id) : NULL;
     eris_wgpu_flush();
     if (s0 && s0->dirty) eris_wgpu_image_upload(src0_id);
     if (s1 && s1->dirty) eris_wgpu_image_upload(src1_id);
+    if (s2 && s2->dirty) eris_wgpu_image_upload(src2_id);
+    if (s3 && s3->dirty) eris_wgpu_image_upload(src3_id);
     if (dst->dirty) eris_wgpu_image_upload(dst_id);
     if (!upload_tri_buffers()) return;
 
@@ -1899,16 +2191,18 @@ void eris_wgpu_draw_triangles_shader(
     memcpy(su.u, sh->u, sizeof(su.u));
     wgpuQueueWriteBuffer(g_queue, g_shader_ubuf, 0, &su, sizeof(su));
 
-    WGPUBindGroupEntry bge[4];
+    WGPUBindGroupEntry bge[6];
     memset(bge, 0, sizeof(bge));
     bge[0].binding = 0; bge[0].buffer = g_shader_ubuf; bge[0].size = sizeof(ShaderUniforms);
     bge[1].binding = 1; bge[1].sampler = (filter_mode == 1) ? g_sampler_linear : g_sampler_nearest;
     bge[2].binding = 2; bge[2].textureView = s0 ? s0->view : g_white_view;
     bge[3].binding = 3; bge[3].textureView = s1 ? s1->view : g_white_view;
+    bge[4].binding = 4; bge[4].textureView = s2 ? s2->view : g_white_view;
+    bge[5].binding = 5; bge[5].textureView = s3 ? s3->view : g_white_view;
     WGPUBindGroupDescriptor bgd;
     memset(&bgd, 0, sizeof(bgd));
     bgd.layout = g_shader_bgl;
-    bgd.entryCount = 4;
+    bgd.entryCount = 6;
     bgd.entries = bge;
     WGPUBindGroup bg = wgpuDeviceCreateBindGroup(g_device, &bgd);
 
@@ -1933,6 +2227,7 @@ void eris_wgpu_draw_triangles_shader(
     wgpuRenderPassEncoderSetVertexBuffer(pass, 0, g_tri_vbuf, 0, (uint64_t)g_tri_vert_count * sizeof(ErisWgpuVertex));
     wgpuRenderPassEncoderSetIndexBuffer(pass, g_tri_ibuf, WGPUIndexFormat_Uint32, 0, (uint64_t)g_tri_idx_count * sizeof(uint32_t));
     wgpuRenderPassEncoderDrawIndexed(pass, g_tri_idx_count, 1, 0, 0, 0);
+    g_draw_call_count++;
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
 
@@ -1943,6 +2238,14 @@ void eris_wgpu_draw_triangles_shader(
     wgpuBindGroupRelease(bg);
 }
 
+void eris_wgpu_draw_triangles_shader(
+    int32_t dst_id, int32_t shader_id,
+    int32_t src0_id, int32_t src1_id,
+    int32_t blend_mode, int32_t filter_mode
+) {
+    eris_wgpu_draw_triangles_shader4(dst_id, shader_id, src0_id, src1_id, 0, 0, blend_mode, filter_mode);
+}
+
 void eris_wgpu_draw_rect(
     int32_t dst_id,
     double x, double y, double w, double h,
@@ -1951,8 +2254,9 @@ void eris_wgpu_draw_rect(
     double br, double bg, double bb, double ba
 ) {
     if (!get_img(dst_id)) return;
+    if (g_qbatch_count > 0) flush_sprite_batch();
     ensure_vec_dst(dst_id);
-    if (g_span_count > 0 || g_prim_count >= ERIS_WGPU_MAX_PRIMS) eris_wgpu_flush();
+    if (g_span_count > 0 || g_prim_count >= ERIS_WGPU_MAX_PRIMS) flush_vec_batch();
     g_vec_dst = dst_id;
     VecPrim *p = &g_prims[g_prim_count++];
     p->g0 = (float)x; p->g1 = (float)y; p->g2 = (float)w; p->g3 = (float)h;
@@ -1968,8 +2272,9 @@ void eris_wgpu_draw_circle(
     double stroke_w
 ) {
     if (!get_img(dst_id)) return;
+    if (g_qbatch_count > 0) flush_sprite_batch();
     ensure_vec_dst(dst_id);
-    if (g_span_count > 0 || g_prim_count >= ERIS_WGPU_MAX_PRIMS) eris_wgpu_flush();
+    if (g_span_count > 0 || g_prim_count >= ERIS_WGPU_MAX_PRIMS) flush_vec_batch();
     g_vec_dst = dst_id;
     VecPrim *p = &g_prims[g_prim_count++];
     memset(p, 0, sizeof(*p));
@@ -1984,8 +2289,9 @@ void eris_wgpu_draw_line(
     double width, double r, double g, double b, double a
 ) {
     if (!get_img(dst_id)) return;
+    if (g_qbatch_count > 0) flush_sprite_batch();
     ensure_vec_dst(dst_id);
-    if (g_span_count > 0 || g_prim_count >= ERIS_WGPU_MAX_PRIMS) eris_wgpu_flush();
+    if (g_span_count > 0 || g_prim_count >= ERIS_WGPU_MAX_PRIMS) flush_vec_batch();
     g_vec_dst = dst_id;
     VecPrim *p = &g_prims[g_prim_count++];
     memset(p, 0, sizeof(*p));
@@ -2002,9 +2308,10 @@ void eris_wgpu_draw_text(
     if (!get_img(dst_id) || !text) return;
     size_t n = strlen(text);
     if (n == 0) return;
+    if (g_qbatch_count > 0) flush_sprite_batch();
     ensure_vec_dst(dst_id);
     if (g_span_count >= ERIS_WGPU_MAX_SPANS || g_char_count + n > ERIS_WGPU_MAX_CHARS) {
-        eris_wgpu_flush();
+        flush_vec_batch();
     }
     g_vec_dst = dst_id;
     if (n > ERIS_WGPU_MAX_CHARS) n = ERIS_WGPU_MAX_CHARS;
@@ -2100,3 +2407,724 @@ int32_t eris_wgpu_read_u8(int32_t idx) {
     if (!g_read_rgba || idx < 0 || idx >= g_read_len) return 0;
     return (int32_t)g_read_rgba[idx];
 }
+
+/* ---- Draw call instrumentation ---- */
+int32_t eris_wgpu_draw_call_count(void) {
+    return g_draw_call_count;
+}
+
+void eris_wgpu_reset_draw_call_count(void) {
+    g_draw_call_count = 0;
+}
+
+/* ---- Last validation/shader error ---- */
+int32_t eris_wgpu_last_error_len(void) {
+    return (int32_t)strlen(g_last_error);
+}
+
+int32_t eris_wgpu_last_error_u8(int32_t idx) {
+    int32_t len = (int32_t)strlen(g_last_error);
+    if (idx < 0 || idx >= len) return -1;
+    return (int32_t)(unsigned char)g_last_error[idx];
+}
+
+/* ---- Window event queue & swapchain blit ---- */
+static void push_win_event(int32_t type, int32_t a, int32_t b) {
+    if (g_event_count >= ERIS_WGPU_MAX_EVENTS) return;
+    g_events[g_event_count].type = type;
+    g_events[g_event_count].a = a;
+    g_events[g_event_count].b = b;
+    g_event_count++;
+}
+
+int32_t eris_wgpu_window_event_count(void) {
+    return g_event_count;
+}
+
+int32_t eris_wgpu_window_event_type(int32_t idx) {
+    if (idx < 0 || idx >= g_event_count) return 0;
+    return g_events[idx].type;
+}
+
+int32_t eris_wgpu_window_event_a(int32_t idx) {
+    if (idx < 0 || idx >= g_event_count) return 0;
+    return g_events[idx].a;
+}
+
+int32_t eris_wgpu_window_event_b(int32_t idx) {
+    if (idx < 0 || idx >= g_event_count) return 0;
+    return g_events[idx].b;
+}
+
+static void release_blit_pipeline(void) {
+    if (g_blit_pipe) { wgpuRenderPipelineRelease(g_blit_pipe); g_blit_pipe = NULL; }
+    if (g_blit_pl) { wgpuPipelineLayoutRelease(g_blit_pl); g_blit_pl = NULL; }
+    if (g_blit_bgl) { wgpuBindGroupLayoutRelease(g_blit_bgl); g_blit_bgl = NULL; }
+    if (g_blit_shader) { wgpuShaderModuleRelease(g_blit_shader); g_blit_shader = NULL; }
+}
+
+static int ensure_blit_pipeline(WGPUTextureFormat fmt) {
+    if (g_blit_pipe && g_surface_format == fmt) return 1;
+    release_blit_pipeline();
+    g_surface_format = fmt;
+
+    WGPUShaderSourceWGSL src_wgsl;
+    memset(&src_wgsl, 0, sizeof(src_wgsl));
+    src_wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    src_wgsl.code = sv(BLIT_WGSL);
+    WGPUShaderModuleDescriptor smd;
+    memset(&smd, 0, sizeof(smd));
+    smd.nextInChain = &src_wgsl.chain;
+    smd.label = sv("eris_wgpu_blit_wgsl");
+    g_blit_shader = wgpuDeviceCreateShaderModule(g_device, &smd);
+    if (!g_blit_shader) return 0;
+
+    WGPUBindGroupLayoutEntry bgle[2];
+    memset(bgle, 0, sizeof(bgle));
+    bgle[0].binding = 0;
+    bgle[0].visibility = WGPUShaderStage_Fragment;
+    bgle[0].sampler.type = WGPUSamplerBindingType_Filtering;
+    bgle[1].binding = 1;
+    bgle[1].visibility = WGPUShaderStage_Fragment;
+    bgle[1].texture.sampleType = WGPUTextureSampleType_Float;
+    bgle[1].texture.viewDimension = WGPUTextureViewDimension_2D;
+
+    WGPUBindGroupLayoutDescriptor bgld;
+    memset(&bgld, 0, sizeof(bgld));
+    bgld.entryCount = 2;
+    bgld.entries = bgle;
+    g_blit_bgl = wgpuDeviceCreateBindGroupLayout(g_device, &bgld);
+
+    WGPUPipelineLayoutDescriptor pld;
+    memset(&pld, 0, sizeof(pld));
+    pld.bindGroupLayoutCount = 1;
+    pld.bindGroupLayouts = &g_blit_bgl;
+    g_blit_pl = wgpuDeviceCreatePipelineLayout(g_device, &pld);
+
+    WGPUColorTargetState cts;
+    memset(&cts, 0, sizeof(cts));
+    cts.format = fmt;
+    cts.writeMask = WGPUColorWriteMask_All;
+
+    WGPUFragmentState fs;
+    memset(&fs, 0, sizeof(fs));
+    fs.module = g_blit_shader;
+    fs.entryPoint = sv("fs_main");
+    fs.targetCount = 1;
+    fs.targets = &cts;
+
+    WGPURenderPipelineDescriptor rpd;
+    memset(&rpd, 0, sizeof(rpd));
+    rpd.layout = g_blit_pl;
+    rpd.vertex.module = g_blit_shader;
+    rpd.vertex.entryPoint = sv("vs_main");
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.multisample.count = 1;
+    rpd.multisample.mask = 0xFFFFFFFFu;
+    rpd.fragment = &fs;
+    g_blit_pipe = wgpuDeviceCreateRenderPipeline(g_device, &rpd);
+    return g_blit_pipe != NULL;
+}
+
+static int configure_surface(int32_t width, int32_t height) {
+    if (!g_surface || !g_adapter || !g_device) return 0;
+    if (width <= 0) width = 1;
+    if (height <= 0) height = 1;
+
+    WGPUSurfaceCapabilities caps;
+    memset(&caps, 0, sizeof(caps));
+    WGPUTextureFormat fmt = WGPUTextureFormat_BGRA8Unorm;
+    WGPUCompositeAlphaMode alpha_mode = WGPUCompositeAlphaMode_Auto;
+    WGPUPresentMode present_mode = WGPUPresentMode_Fifo;
+    if (wgpuSurfaceGetCapabilities(g_surface, g_adapter, &caps) == WGPUStatus_Success) {
+        if (caps.formatCount > 0 && caps.formats) {
+            fmt = caps.formats[0];
+            for (size_t i = 0; i < caps.formatCount; i++) {
+                if (caps.formats[i] == WGPUTextureFormat_BGRA8Unorm ||
+                    caps.formats[i] == WGPUTextureFormat_RGBA8Unorm) {
+                    fmt = caps.formats[i];
+                    break;
+                }
+            }
+        }
+        if (caps.alphaModeCount > 0 && caps.alphaModes) {
+            alpha_mode = caps.alphaModes[0];
+        }
+        wgpuSurfaceCapabilitiesFreeMembers(caps);
+    }
+
+    WGPUSurfaceConfiguration cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.device = g_device;
+    cfg.format = fmt;
+    cfg.usage = WGPUTextureUsage_RenderAttachment;
+    cfg.width = (uint32_t)width;
+    cfg.height = (uint32_t)height;
+    cfg.alphaMode = alpha_mode;
+    cfg.presentMode = present_mode;
+    wgpuSurfaceConfigure(g_surface, &cfg);
+    g_surface_configured = 1;
+    g_win_w = width;
+    g_win_h = height;
+    return ensure_blit_pipeline(fmt);
+}
+
+static void release_surface_resources(void) {
+    if (g_surface) {
+        if (g_surface_configured) {
+            wgpuSurfaceUnconfigure(g_surface);
+            g_surface_configured = 0;
+        }
+        wgpuSurfaceRelease(g_surface);
+        g_surface = NULL;
+    }
+    release_blit_pipeline();
+}
+
+int32_t eris_wgpu_window_present(int32_t src_id) {
+    if (!g_surface || !g_surface_configured || !g_device) return -1;
+    ErisWgpuImage *src = get_img(src_id);
+    if (!src) return -2;
+    eris_wgpu_flush();
+    if (src->dirty) eris_wgpu_image_upload(src_id);
+
+    WGPUSurfaceTexture st;
+    memset(&st, 0, sizeof(st));
+    wgpuSurfaceGetCurrentTexture(g_surface, &st);
+    if (st.status == WGPUSurfaceGetCurrentTextureStatus_Outdated ||
+        st.status == WGPUSurfaceGetCurrentTextureStatus_Lost) {
+        if (st.texture) wgpuTextureRelease(st.texture);
+        if (!configure_surface(g_win_w, g_win_h)) return -3;
+        memset(&st, 0, sizeof(st));
+        wgpuSurfaceGetCurrentTexture(g_surface, &st);
+    }
+    if ((st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
+         st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) || !st.texture) {
+        if (st.texture) wgpuTextureRelease(st.texture);
+        return -4;
+    }
+
+    WGPUTextureView view = wgpuTextureCreateView(st.texture, NULL);
+    if (!view) {
+        wgpuTextureRelease(st.texture);
+        return -5;
+    }
+
+    WGPUBindGroupEntry bge[2];
+    memset(bge, 0, sizeof(bge));
+    bge[0].binding = 0;
+    bge[0].sampler = g_sampler_linear;
+    bge[1].binding = 1;
+    bge[1].textureView = src->view;
+    WGPUBindGroupDescriptor bgd;
+    memset(&bgd, 0, sizeof(bgd));
+    bgd.layout = g_blit_bgl;
+    bgd.entryCount = 2;
+    bgd.entries = bge;
+    WGPUBindGroup bg = wgpuDeviceCreateBindGroup(g_device, &bgd);
+
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
+    WGPURenderPassColorAttachment att;
+    memset(&att, 0, sizeof(att));
+    att.view = view;
+    att.loadOp = WGPULoadOp_Clear;
+    att.storeOp = WGPUStoreOp_Store;
+    att.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+    att.clearValue.a = 1.0;
+
+    WGPURenderPassDescriptor rpd;
+    memset(&rpd, 0, sizeof(rpd));
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &att;
+
+    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(pass, g_blit_pipe);
+    wgpuRenderPassEncoderSetBindGroup(pass, 0, bg, 0, NULL);
+    wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+    g_draw_call_count++;
+    wgpuRenderPassEncoderEnd(pass);
+    wgpuRenderPassEncoderRelease(pass);
+
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, NULL);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(g_queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+    wgpuBindGroupRelease(bg);
+
+    WGPUStatus pst = wgpuSurfacePresent(g_surface);
+    wgpuTextureViewRelease(view);
+    wgpuTextureRelease(st.texture);
+    if (st.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+        configure_surface(g_win_w, g_win_h);
+    }
+    return pst == WGPUStatus_Success ? 0 : -6;
+}
+
+int32_t eris_wgpu_window_is_open(void) {
+    return g_win_open;
+}
+
+int32_t eris_wgpu_window_width(void) {
+    return g_win_w;
+}
+
+int32_t eris_wgpu_window_height(void) {
+    return g_win_h;
+}
+
+#if defined(__linux__)
+/* Dynamically loaded X11 (zero link-time -lX11 dependency; degrades cleanly headless). */
+typedef void ErisXDisplay;
+typedef unsigned long ErisXWindow;
+typedef unsigned long ErisXAtom;
+typedef unsigned long ErisXKeySym;
+
+typedef struct {
+    long flags;
+    int x, y;
+    int width, height;
+    int min_width, min_height;
+    int max_width, max_height;
+    int pad[10];
+} ErisXSizeHints;
+
+typedef union {
+    int type;
+    char pad[192];
+} ErisXEvent;
+
+typedef struct {
+    void *lib;
+    ErisXDisplay *(*open_display)(const char *);
+    int (*close_display)(ErisXDisplay *);
+    int (*default_screen)(ErisXDisplay *);
+    ErisXWindow (*root_window)(ErisXDisplay *, int);
+    unsigned long (*black_pixel)(ErisXDisplay *, int);
+    ErisXWindow (*create_simple_window)(ErisXDisplay *, ErisXWindow, int, int, unsigned int, unsigned int, unsigned int, unsigned long, unsigned long);
+    int (*destroy_window)(ErisXDisplay *, ErisXWindow);
+    int (*store_name)(ErisXDisplay *, ErisXWindow, const char *);
+    int (*resize_window)(ErisXDisplay *, ErisXWindow, unsigned int, unsigned int);
+    int (*select_input)(ErisXDisplay *, ErisXWindow, long);
+    int (*map_window)(ErisXDisplay *, ErisXWindow);
+    int (*flush)(ErisXDisplay *);
+    int (*pending)(ErisXDisplay *);
+    int (*next_event)(ErisXDisplay *, ErisXEvent *);
+    ErisXAtom (*intern_atom)(ErisXDisplay *, const char *, int);
+    int (*set_wm_protocols)(ErisXDisplay *, ErisXWindow, ErisXAtom *, int);
+    void (*set_wm_normal_hints)(ErisXDisplay *, ErisXWindow, ErisXSizeHints *);
+    ErisXKeySym (*keycode_to_keysym)(ErisXDisplay *, unsigned int, int);
+} ErisX11Api;
+
+static ErisX11Api g_x11;
+static ErisXDisplay *g_x_display = NULL;
+static ErisXWindow g_x_window = 0;
+static ErisXAtom g_x_wm_delete = 0;
+
+static void x11_load_sym(void *dst, const char *name) {
+    void *sym = dlsym(g_x11.lib, name);
+    memcpy(dst, &sym, sizeof(void *));
+}
+
+static int x11_ensure_loaded(void) {
+    if (g_x11.lib) return 1;
+    g_x11.lib = dlopen("libX11.so.6", RTLD_LAZY);
+    if (!g_x11.lib) return 0;
+    x11_load_sym(&g_x11.open_display, "XOpenDisplay");
+    x11_load_sym(&g_x11.close_display, "XCloseDisplay");
+    x11_load_sym(&g_x11.default_screen, "XDefaultScreen");
+    x11_load_sym(&g_x11.root_window, "XRootWindow");
+    x11_load_sym(&g_x11.black_pixel, "XBlackPixel");
+    x11_load_sym(&g_x11.create_simple_window, "XCreateSimpleWindow");
+    x11_load_sym(&g_x11.destroy_window, "XDestroyWindow");
+    x11_load_sym(&g_x11.store_name, "XStoreName");
+    x11_load_sym(&g_x11.resize_window, "XResizeWindow");
+    x11_load_sym(&g_x11.select_input, "XSelectInput");
+    x11_load_sym(&g_x11.map_window, "XMapWindow");
+    x11_load_sym(&g_x11.flush, "XFlush");
+    x11_load_sym(&g_x11.pending, "XPending");
+    x11_load_sym(&g_x11.next_event, "XNextEvent");
+    x11_load_sym(&g_x11.intern_atom, "XInternAtom");
+    x11_load_sym(&g_x11.set_wm_protocols, "XSetWMProtocols");
+    x11_load_sym(&g_x11.set_wm_normal_hints, "XSetWMNormalHints");
+    x11_load_sym(&g_x11.keycode_to_keysym, "XKeycodeToKeysym");
+    if (!g_x11.open_display || !g_x11.create_simple_window || !g_x11.map_window ||
+        !g_x11.pending || !g_x11.next_event || !g_x11.destroy_window || !g_x11.close_display) {
+        dlclose(g_x11.lib);
+        memset(&g_x11, 0, sizeof(g_x11));
+        return 0;
+    }
+    return 1;
+}
+
+static int32_t x11_keysym_to_eris(ErisXKeySym ks) {
+    if (ks >= 'a' && ks <= 'z') return (int32_t)(ks - 'a' + 'A');
+    if (ks >= 'A' && ks <= 'Z') return (int32_t)ks;
+    if (ks >= '0' && ks <= '9') return (int32_t)ks;
+    switch (ks) {
+        case 0x0020: return 32;  /* space */
+        case 0xff09: return 128; /* Tab */
+        case 0xff0d: return 129; /* Return */
+        case 0xff1b: return 130; /* Escape */
+        case 0xff08: return 131; /* BackSpace */
+        case 0xff51: return 132; /* Left */
+        case 0xff53: return 133; /* Right */
+        case 0xff52: return 134; /* Up */
+        case 0xff54: return 135; /* Down */
+        case 0xffe1: case 0xffe2: return 136; /* Shift */
+        case 0xffe3: case 0xffe4: return 137; /* Control */
+        case 0xffe9: case 0xffea: return 138; /* Alt */
+        default: return 0;
+    }
+}
+
+int32_t eris_wgpu_window_open(const char *title, int32_t width, int32_t height, int32_t resizable) {
+    if (g_win_open) return 0;
+    if (!g_device) {
+        if (eris_wgpu_init() != 0) return -1;
+    }
+    if (!x11_ensure_loaded()) return -2;
+    const char *disp_env = getenv("DISPLAY");
+    if (!disp_env || disp_env[0] == '\0') return -3;
+    g_x_display = g_x11.open_display(NULL);
+    if (!g_x_display) return -4;
+
+    int32_t w = width > 0 ? width : 640;
+    int32_t h = height > 0 ? height : 480;
+    int scr = g_x11.default_screen ? g_x11.default_screen(g_x_display) : 0;
+    ErisXWindow root = g_x11.root_window(g_x_display, scr);
+    unsigned long black = g_x11.black_pixel ? g_x11.black_pixel(g_x_display, scr) : 0ul;
+    g_x_window = g_x11.create_simple_window(g_x_display, root, 0, 0, (unsigned int)w, (unsigned int)h, 0u, black, black);
+    if (!g_x_window) {
+        g_x11.close_display(g_x_display);
+        g_x_display = NULL;
+        return -5;
+    }
+    if (g_x11.store_name && title) g_x11.store_name(g_x_display, g_x_window, title);
+    if (!resizable && g_x11.set_wm_normal_hints) {
+        ErisXSizeHints hints;
+        memset(&hints, 0, sizeof(hints));
+        hints.flags = 16L | 32L; /* PMinSize | PMaxSize */
+        hints.min_width = w; hints.min_height = h;
+        hints.max_width = w; hints.max_height = h;
+        g_x11.set_wm_normal_hints(g_x_display, g_x_window, &hints);
+    }
+    if (g_x11.intern_atom && g_x11.set_wm_protocols) {
+        g_x_wm_delete = g_x11.intern_atom(g_x_display, "WM_DELETE_WINDOW", 0);
+        g_x11.set_wm_protocols(g_x_display, g_x_window, &g_x_wm_delete, 1);
+    }
+    if (g_x11.select_input) {
+        /* KeyPress|KeyRelease|ButtonPress|ButtonRelease|PointerMotion|StructureNotify */
+        g_x11.select_input(g_x_display, g_x_window, 1L | 2L | 4L | 8L | 64L | 131072L);
+    }
+    g_x11.map_window(g_x_display, g_x_window);
+    if (g_x11.flush) g_x11.flush(g_x_display);
+
+    WGPUSurfaceSourceXlibWindow xsrc;
+    memset(&xsrc, 0, sizeof(xsrc));
+    xsrc.chain.sType = WGPUSType_SurfaceSourceXlibWindow;
+    xsrc.display = g_x_display;
+    xsrc.window = (uint64_t)g_x_window;
+    WGPUSurfaceDescriptor sdesc;
+    memset(&sdesc, 0, sizeof(sdesc));
+    sdesc.nextInChain = &xsrc.chain;
+    g_surface = wgpuInstanceCreateSurface(g_instance, &sdesc);
+    if (!g_surface || !configure_surface(w, h)) {
+        release_surface_resources();
+        g_x11.destroy_window(g_x_display, g_x_window);
+        g_x11.close_display(g_x_display);
+        g_x_window = 0;
+        g_x_display = NULL;
+        return -6;
+    }
+    g_win_open = 1;
+    g_event_count = 0;
+    return 0;
+}
+
+void eris_wgpu_window_close(void) {
+    release_surface_resources();
+    if (g_x_display) {
+        if (g_x_window && g_x11.destroy_window) g_x11.destroy_window(g_x_display, g_x_window);
+        if (g_x11.close_display) g_x11.close_display(g_x_display);
+        g_x_window = 0;
+        g_x_display = NULL;
+    }
+    g_win_open = 0;
+    g_event_count = 0;
+}
+
+void eris_wgpu_window_set_title(const char *title) {
+    if (g_x_display && g_x_window && g_x11.store_name && title) {
+        g_x11.store_name(g_x_display, g_x_window, title);
+        if (g_x11.flush) g_x11.flush(g_x_display);
+    }
+}
+
+void eris_wgpu_window_set_size(int32_t width, int32_t height) {
+    if (g_x_display && g_x_window && g_x11.resize_window && width > 0 && height > 0) {
+        g_x11.resize_window(g_x_display, g_x_window, (unsigned int)width, (unsigned int)height);
+        if (g_x11.flush) g_x11.flush(g_x_display);
+        configure_surface(width, height);
+    }
+}
+
+int32_t eris_wgpu_window_poll(void) {
+    g_event_count = 0;
+    if (!g_win_open || !g_x_display) return 0;
+    while (g_x11.pending(g_x_display) > 0) {
+        ErisXEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        g_x11.next_event(g_x_display, &ev);
+        if (ev.type == 2 || ev.type == 3) { /* KeyPress / KeyRelease */
+            unsigned int keycode = 0;
+            unsigned int state = 0;
+            memcpy(&state, ev.pad + 80, sizeof(state));
+            memcpy(&keycode, ev.pad + 84, sizeof(keycode));
+            ErisXKeySym ks = g_x11.keycode_to_keysym ? g_x11.keycode_to_keysym(g_x_display, keycode, (state & 1u) ? 1 : 0) : 0;
+            int32_t ek = x11_keysym_to_eris(ks);
+            push_win_event(ev.type == 2 ? 1 : 2, ek, 0);
+            if (ev.type == 2 && ks >= 32 && ks <= 126) {
+                push_win_event(8, (int32_t)ks, 0);
+            }
+        } else if (ev.type == 6) { /* MotionNotify */
+            int x = 0, y = 0;
+            memcpy(&x, ev.pad + 64, sizeof(x));
+            memcpy(&y, ev.pad + 68, sizeof(y));
+            push_win_event(3, (int32_t)x, (int32_t)y);
+        } else if (ev.type == 4 || ev.type == 5) { /* ButtonPress / ButtonRelease */
+            unsigned int btn = 0;
+            memcpy(&btn, ev.pad + 84, sizeof(btn));
+            if (ev.type == 4 && (btn == 4u || btn == 5u)) {
+                push_win_event(6, 0, btn == 4u ? 1 : -1);
+            } else if (btn >= 1u && btn <= 3u) {
+                int32_t mb = (btn == 1u) ? 0 : (btn == 2u ? 1 : 2);
+                push_win_event(ev.type == 4 ? 4 : 5, mb, 0);
+            }
+        } else if (ev.type == 22) { /* ConfigureNotify */
+            int w = 0, h = 0;
+            memcpy(&w, ev.pad + 56, sizeof(w));
+            memcpy(&h, ev.pad + 60, sizeof(h));
+            if (w > 0 && h > 0 && (w != g_win_w || h != g_win_h)) {
+                configure_surface((int32_t)w, (int32_t)h);
+                push_win_event(7, (int32_t)w, (int32_t)h);
+            }
+        } else if (ev.type == 33) { /* ClientMessage */
+            long atom_val = 0;
+            memcpy(&atom_val, ev.pad + 56, sizeof(atom_val));
+            if ((ErisXAtom)atom_val == g_x_wm_delete) {
+                eris_wgpu_window_close();
+                return 0;
+            }
+        }
+    }
+    return g_win_open;
+}
+
+#elif defined(_WIN32)
+#pragma comment(lib, "user32.lib")
+static HWND g_hwnd = NULL;
+static HINSTANCE g_hinstance = NULL;
+static const wchar_t *ERIS_WGPU_WND_CLASS = L"ErisWgpuWindowClass";
+
+static int32_t win_vk_to_eris(unsigned int vk) {
+    if (vk >= 'A' && vk <= 'Z') return (int32_t)vk;
+    if (vk >= '0' && vk <= '9') return (int32_t)vk;
+    switch (vk) {
+        case VK_SPACE: return 32;
+        case VK_TAB: return 128;
+        case VK_RETURN: return 129;
+        case VK_ESCAPE: return 130;
+        case VK_BACK: return 131;
+        case VK_LEFT: return 132;
+        case VK_RIGHT: return 133;
+        case VK_UP: return 134;
+        case VK_DOWN: return 135;
+        case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT: return 136;
+        case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL: return 137;
+        case VK_MENU: case VK_LMENU: case VK_RMENU: return 138;
+        default: return 0;
+    }
+}
+
+static LRESULT CALLBACK eris_wgpu_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CLOSE:
+            g_win_open = 0;
+            return 0;
+        case WM_SIZE: {
+            int32_t nw = (int32_t)(LOWORD(lp));
+            int32_t nh = (int32_t)(HIWORD(lp));
+            if (nw > 0 && nh > 0 && (nw != g_win_w || nh != g_win_h)) {
+                configure_surface(nw, nh);
+                push_win_event(7, nw, nh);
+            }
+            return 0;
+        }
+        case WM_KEYDOWN:
+            push_win_event(1, win_vk_to_eris((unsigned int)wp), 0);
+            return 0;
+        case WM_KEYUP:
+            push_win_event(2, win_vk_to_eris((unsigned int)wp), 0);
+            return 0;
+        case WM_CHAR:
+            if (wp >= 32 && wp <= 126) push_win_event(8, (int32_t)wp, 0);
+            return 0;
+        case WM_MOUSEMOVE:
+            push_win_event(3, (int32_t)(short)LOWORD(lp), (int32_t)(short)HIWORD(lp));
+            return 0;
+        case WM_LBUTTONDOWN: push_win_event(4, 0, 0); return 0;
+        case WM_LBUTTONUP:   push_win_event(5, 0, 0); return 0;
+        case WM_MBUTTONDOWN: push_win_event(4, 1, 0); return 0;
+        case WM_MBUTTONUP:   push_win_event(5, 1, 0); return 0;
+        case WM_RBUTTONDOWN: push_win_event(4, 2, 0); return 0;
+        case WM_RBUTTONUP:   push_win_event(5, 2, 0); return 0;
+        case WM_MOUSEWHEEL:
+            push_win_event(6, 0, GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA);
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+int32_t eris_wgpu_window_open(const char *title, int32_t width, int32_t height, int32_t resizable) {
+    if (g_win_open) return 0;
+    if (!g_device) {
+        if (eris_wgpu_init() != 0) return -1;
+    }
+    g_hinstance = GetModuleHandleW(NULL);
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = eris_wgpu_wndproc;
+    wc.hInstance = g_hinstance;
+    wc.lpszClassName = ERIS_WGPU_WND_CLASS;
+    wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
+    RegisterClassExW(&wc);
+
+    int32_t w = width > 0 ? width : 640;
+    int32_t h = height > 0 ? height : 480;
+    DWORD style = resizable ? WS_OVERLAPPEDWINDOW : (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX);
+    RECT rc = {0, 0, w, h};
+    AdjustWindowRect(&rc, style, FALSE);
+
+    wchar_t wtitle[256];
+    wtitle[0] = L'\0';
+    if (title) MultiByteToWideChar(CP_UTF8, 0, title, -1, wtitle, 255);
+
+    g_hwnd = CreateWindowExW(
+        0, ERIS_WGPU_WND_CLASS, wtitle[0] ? wtitle : L"ErisScript",
+        style, CW_USEDEFAULT, CW_USEDEFAULT,
+        rc.right - rc.left, rc.bottom - rc.top,
+        NULL, NULL, g_hinstance, NULL
+    );
+    if (!g_hwnd) return -2;
+    ShowWindow(g_hwnd, SW_SHOW);
+
+    WGPUSurfaceSourceWindowsHWND wsrc;
+    memset(&wsrc, 0, sizeof(wsrc));
+    wsrc.chain.sType = WGPUSType_SurfaceSourceWindowsHWND;
+    wsrc.hinstance = g_hinstance;
+    wsrc.hwnd = g_hwnd;
+    WGPUSurfaceDescriptor sdesc;
+    memset(&sdesc, 0, sizeof(sdesc));
+    sdesc.nextInChain = &wsrc.chain;
+    g_surface = wgpuInstanceCreateSurface(g_instance, &sdesc);
+    if (!g_surface || !configure_surface(w, h)) {
+        release_surface_resources();
+        DestroyWindow(g_hwnd);
+        g_hwnd = NULL;
+        return -3;
+    }
+    g_win_open = 1;
+    g_event_count = 0;
+    return 0;
+}
+
+void eris_wgpu_window_close(void) {
+    release_surface_resources();
+    if (g_hwnd) {
+        DestroyWindow(g_hwnd);
+        g_hwnd = NULL;
+    }
+    g_win_open = 0;
+    g_event_count = 0;
+}
+
+void eris_wgpu_window_set_title(const char *title) {
+    if (!g_hwnd || !title) return;
+    wchar_t wtitle[256];
+    wtitle[0] = L'\0';
+    MultiByteToWideChar(CP_UTF8, 0, title, -1, wtitle, 255);
+    SetWindowTextW(g_hwnd, wtitle);
+}
+
+void eris_wgpu_window_set_size(int32_t width, int32_t height) {
+    if (!g_hwnd || width <= 0 || height <= 0) return;
+    SetWindowPos(g_hwnd, NULL, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER);
+    configure_surface(width, height);
+}
+
+int32_t eris_wgpu_window_poll(void) {
+    g_event_count = 0;
+    if (!g_win_open || !g_hwnd) return 0;
+    MSG msg;
+    while (PeekMessageW(&msg, g_hwnd, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (!g_win_open) {
+        eris_wgpu_window_close();
+    }
+    return g_win_open;
+}
+
+#else
+/* macOS / other platforms: expose Metal layer hook on Apple, clean no-op window API otherwise. */
+int32_t eris_wgpu_window_open(const char *title, int32_t width, int32_t height, int32_t resizable) {
+    (void)title; (void)width; (void)height; (void)resizable;
+    return -1;
+}
+
+void eris_wgpu_window_close(void) {
+    release_surface_resources();
+    g_win_open = 0;
+    g_event_count = 0;
+}
+
+void eris_wgpu_window_set_title(const char *title) {
+    (void)title;
+}
+
+void eris_wgpu_window_set_size(int32_t width, int32_t height) {
+    (void)width; (void)height;
+}
+
+int32_t eris_wgpu_window_poll(void) {
+    g_event_count = 0;
+    return g_win_open;
+}
+
+#ifdef __APPLE__
+int32_t eris_wgpu_surface_attach_metal_layer(void *metal_layer, int32_t width, int32_t height) {
+    if (!metal_layer) return -1;
+    if (!g_device) {
+        if (eris_wgpu_init() != 0) return -2;
+    }
+    release_surface_resources();
+    WGPUSurfaceSourceMetalLayer msrc;
+    memset(&msrc, 0, sizeof(msrc));
+    msrc.chain.sType = WGPUSType_SurfaceSourceMetalLayer;
+    msrc.layer = metal_layer;
+    WGPUSurfaceDescriptor sdesc;
+    memset(&sdesc, 0, sizeof(sdesc));
+    sdesc.nextInChain = &msrc.chain;
+    g_surface = wgpuInstanceCreateSurface(g_instance, &sdesc);
+    if (!g_surface || !configure_surface(width, height)) {
+        release_surface_resources();
+        return -3;
+    }
+    g_win_open = 1;
+    return 0;
+}
+#endif
+#endif

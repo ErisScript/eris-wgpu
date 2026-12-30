@@ -6,12 +6,13 @@ Reusable **`wgpu-native` (WebGPU)** 2D GPU rendering library for [ErisScript](ht
 
 ## Features / 主な機能
 
-- **Headless WebGPU (`wgpu-native` v29) Device & Queue** — Adapter discovery, resource lifecycle, built-in 1×1 white texture, and clean shutdown.
-- **GPU Texture Pool (`WGPUTexture`)** — Up to 256 RGBA8 textures with CPU staging, dirty tracking, `clear()` CPU/GPU sync, `wgpuQueueWriteTexture` uploads, and `wgpuBufferMapAsync` readback.
+- **WebGPU (`wgpu-native` v29) Device, Queue & Swapchain** — Headless or windowed (`WGPUSurface` via dynamically loaded X11 on Linux, Win32 HWND on Windows, `CAMetalLayer` hook on macOS) with event polling and clean shutdown.
+- **Dynamic GPU Texture & Shader Pools** — Growable `WGPUTexture` / shader pools (initial 256 images / 64 shaders, auto-doubling) with CPU staging, dirty tracking, `clear()` CPU/GPU sync, `wgpuQueueWriteTexture` uploads, and `wgpuBufferMapAsync` readback.
+- **Batched Sprite/Quad Rendering** — Consecutive quads sharing destination, source, blend, filter, and color matrix batch into a single indexed GPU draw call with cached per-texture `WGPUBindGroup`s and draw-call instrumentation (`wgpuDrawCallCount`).
 - **All 13 Ebiten Blend Modes** — `SourceOver`, `Copy`, `Lighter`, `Clear`, `DestinationOver`, `SourceIn`, `DestinationIn`, `SourceOut`, `DestinationOut`, `SourceAtop`, `DestinationAtop`, `Xor`, `Multiply`.
 - **5×4 Color Matrix (`ColorM`)** — Full affine RGBA transformation on textured quads and triangles.
 - **2D Triangle Mesh Pipeline (`DrawTriangles`)** — Indexed vertex-colored & textured triangles with `ClampToZero`, `Repeat`, and `ClampToEdge` addressing.
-- **Custom WGSL Fragment Shaders** — `newWgpuShader`, `setVec4` (8 uniform slots), `drawRectShader`, and `drawTrianglesShader`.
+- **Custom WGSL Fragment Shaders** — `newWgpuShader` with validation error scope diagnostics (`wgpuLastError`), `setVec4` (8 uniform slots), up to **4 texture slots** (`tex0..tex3`), `drawRectShader`/`4`, and `drawTrianglesShader`/`4`.
 - **Batched WGSL Vector SDF & Bitmap Text** — Rounded rectangles, borders, circles, stroked rings, capsule anti-aliased lines, and bitmap text with strict painter Z-order flushing.
 - **Safe ErisScript API** — Consumers never need `unsafe` blocks or direct C header bindings.
 

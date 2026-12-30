@@ -34,9 +34,28 @@ import {
   eris_wgpu_draw_text,
   eris_wgpu_read_image,
   eris_wgpu_read_u8,
+  eris_wgpu_draw_call_count,
+  eris_wgpu_reset_draw_call_count,
+  eris_wgpu_last_error_len,
+  eris_wgpu_last_error_u8,
+  eris_wgpu_draw_rect_shader4,
+  eris_wgpu_draw_triangles_shader4,
+  eris_wgpu_window_open,
+  eris_wgpu_window_close,
+  eris_wgpu_window_is_open,
+  eris_wgpu_window_set_title,
+  eris_wgpu_window_set_size,
+  eris_wgpu_window_width,
+  eris_wgpu_window_height,
+  eris_wgpu_window_poll,
+  eris_wgpu_window_event_count,
+  eris_wgpu_window_event_type,
+  eris_wgpu_window_event_a,
+  eris_wgpu_window_event_b,
+  eris_wgpu_window_present,
 } from "c:eris_wgpu.h";
 
-export const ERIS_WGPU_VERSION: string = "0.1.0";
+export const ERIS_WGPU_VERSION: string = "0.2.0";
 
 // All 13 Ebiten-compatible Porter-Duff / blend modes
 export const WGPU_BLEND_SOURCE_OVER: int = 0;
@@ -61,6 +80,16 @@ export const WGPU_FILTER_LINEAR: int = 1;
 export const WGPU_ADDRESS_CLAMP_TO_ZERO: int = 0;
 export const WGPU_ADDRESS_REPEAT: int = 1;
 export const WGPU_ADDRESS_CLAMP_TO_EDGE: int = 2;
+
+// Window event types returned by wgpuWindowEventType(idx)
+export const WGPU_EVENT_KEY_DOWN: int = 1;
+export const WGPU_EVENT_KEY_UP: int = 2;
+export const WGPU_EVENT_MOUSE_MOVE: int = 3;
+export const WGPU_EVENT_MOUSE_DOWN: int = 4;
+export const WGPU_EVENT_MOUSE_UP: int = 5;
+export const WGPU_EVENT_WHEEL: int = 6;
+export const WGPU_EVENT_RESIZE: int = 7;
+export const WGPU_EVENT_CHAR: int = 8;
 
 let gInitialized: bool = false;
 
@@ -281,6 +310,35 @@ export function wgpuTriDraw(
   }
 }
 
+// --- Diagnostics & draw call counter ---
+export function wgpuDrawCallCount(): int {
+  if (!gInitialized) { return 0; }
+  unsafe {
+    return eris_wgpu_draw_call_count() + 0;
+  }
+}
+
+export function wgpuResetDrawCallCount(): void {
+  if (!gInitialized) { return; }
+  unsafe {
+    eris_wgpu_reset_draw_call_count();
+  }
+}
+
+export function wgpuLastError(): string {
+  if (!gInitialized) { return ""; }
+  let out = "";
+  unsafe {
+    const n = eris_wgpu_last_error_len() + 0;
+    for (let i = 0; i < n; i++) {
+      const b = eris_wgpu_last_error_u8(i) + 0;
+      if (b < 0) { break; }
+      out = out + String.fromCodePoint(b);
+    }
+  }
+  return out;
+}
+
 // --- Custom WGSL Fragment Shader API ---
 export function wgpuShaderCreate(wgslBody: string): int {
   wgpuInit();
@@ -289,6 +347,10 @@ export function wgpuShaderCreate(wgslBody: string): int {
     id = eris_wgpu_shader_create(wgslBody) + 0;
   }
   if (id <= 0) {
+    const detail = wgpuLastError();
+    if (detail.length > 0) {
+      throw new Error(`eris_wgpu_shader_create failed with code ${id}: ${detail}`);
+    }
     throw new Error(`eris_wgpu_shader_create failed with code ${id}`);
   }
   return id;
@@ -329,6 +391,27 @@ export function wgpuDrawRectShader(
   }
 }
 
+export function wgpuDrawRectShader4(
+  dstId: int, shaderId: int,
+  w: float64, h: float64,
+  src0Id: int, src1Id: int, src2Id: int, src3Id: int,
+  m00: float64, m01: float64, m02: float64,
+  m10: float64, m11: float64, m12: float64,
+  blendMode: int, filterMode: int
+): void {
+  if (dstId <= 0 || shaderId <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_draw_rect_shader4(
+      dstId, shaderId,
+      w, h,
+      src0Id, src1Id, src2Id, src3Id,
+      m00, m01, m02,
+      m10, m11, m12,
+      blendMode, filterMode
+    );
+  }
+}
+
 export function wgpuDrawTrianglesShader(
   dstId: int, shaderId: int,
   src0Id: int, src1Id: int,
@@ -337,6 +420,109 @@ export function wgpuDrawTrianglesShader(
   if (dstId <= 0 || shaderId <= 0 || !gInitialized) { return; }
   unsafe {
     eris_wgpu_draw_triangles_shader(dstId, shaderId, src0Id, src1Id, blendMode, filterMode);
+  }
+}
+
+export function wgpuDrawTrianglesShader4(
+  dstId: int, shaderId: int,
+  src0Id: int, src1Id: int, src2Id: int, src3Id: int,
+  blendMode: int, filterMode: int
+): void {
+  if (dstId <= 0 || shaderId <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_draw_triangles_shader4(dstId, shaderId, src0Id, src1Id, src2Id, src3Id, blendMode, filterMode);
+  }
+}
+
+// --- OS Window & WGPUSurface Swapchain ---
+export function wgpuWindowOpen(title: string, width: int, height: int, resizable: bool): bool {
+  wgpuInit();
+  unsafe {
+    return (eris_wgpu_window_open(title, width, height, resizable ? 1 : 0) + 0) === 0;
+  }
+}
+
+export function wgpuWindowClose(): void {
+  if (!gInitialized) { return; }
+  unsafe {
+    eris_wgpu_window_close();
+  }
+}
+
+export function wgpuWindowIsOpen(): bool {
+  if (!gInitialized) { return false; }
+  unsafe {
+    return (eris_wgpu_window_is_open() + 0) !== 0;
+  }
+}
+
+export function wgpuWindowSetTitle(title: string): void {
+  if (!gInitialized) { return; }
+  unsafe {
+    eris_wgpu_window_set_title(title);
+  }
+}
+
+export function wgpuWindowSetSize(width: int, height: int): void {
+  if (!gInitialized) { return; }
+  unsafe {
+    eris_wgpu_window_set_size(width, height);
+  }
+}
+
+export function wgpuWindowWidth(): int {
+  if (!gInitialized) { return 0; }
+  unsafe {
+    return eris_wgpu_window_width() + 0;
+  }
+}
+
+export function wgpuWindowHeight(): int {
+  if (!gInitialized) { return 0; }
+  unsafe {
+    return eris_wgpu_window_height() + 0;
+  }
+}
+
+export function wgpuWindowPoll(): bool {
+  if (!gInitialized) { return false; }
+  unsafe {
+    return (eris_wgpu_window_poll() + 0) !== 0;
+  }
+}
+
+export function wgpuWindowEventCount(): int {
+  if (!gInitialized) { return 0; }
+  unsafe {
+    return eris_wgpu_window_event_count() + 0;
+  }
+}
+
+export function wgpuWindowEventType(idx: int): int {
+  if (!gInitialized) { return 0; }
+  unsafe {
+    return eris_wgpu_window_event_type(idx) + 0;
+  }
+}
+
+export function wgpuWindowEventA(idx: int): int {
+  if (!gInitialized) { return 0; }
+  unsafe {
+    return eris_wgpu_window_event_a(idx) + 0;
+  }
+}
+
+export function wgpuWindowEventB(idx: int): int {
+  if (!gInitialized) { return 0; }
+  unsafe {
+    return eris_wgpu_window_event_b(idx) + 0;
+  }
+}
+
+export function wgpuWindowPresent(srcId: int): bool {
+  if (srcId <= 0 || !gInitialized) { return false; }
+  unsafe {
+    return (eris_wgpu_window_present(srcId) + 0) === 0;
   }
 }
 

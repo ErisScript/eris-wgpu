@@ -147,6 +147,50 @@ int32_t eris_wgpu_read_image(int32_t id);
 /* Read one RGBA byte from the last read_image() call. */
 int32_t eris_wgpu_read_u8(int32_t idx);
 
+/* Draw call instrumentation for batching verification and profiling. */
+int32_t eris_wgpu_draw_call_count(void);
+void eris_wgpu_reset_draw_call_count(void);
+
+/* Last validation/shader error message captured via wgpu error scopes. */
+int32_t eris_wgpu_last_error_len(void);
+int32_t eris_wgpu_last_error_u8(int32_t idx);
+
+/* 4-texture custom WGSL shader draw variants (tex0..tex3). */
+void eris_wgpu_draw_rect_shader4(
+    int32_t dst_id, int32_t shader_id,
+    double w, double h,
+    int32_t src0_id, int32_t src1_id, int32_t src2_id, int32_t src3_id,
+    double m00, double m01, double m02,
+    double m10, double m11, double m12,
+    int32_t blend_mode, int32_t filter_mode
+);
+void eris_wgpu_draw_triangles_shader4(
+    int32_t dst_id, int32_t shader_id,
+    int32_t src0_id, int32_t src1_id, int32_t src2_id, int32_t src3_id,
+    int32_t blend_mode, int32_t filter_mode
+);
+
+/* OS window + WGPUSurface swapchain & input event pump.
+ * Event types: 1=keyDown, 2=keyUp, 3=mouseMove, 4=mouseDown, 5=mouseUp, 6=wheel, 7=resize, 8=char. */
+int32_t eris_wgpu_window_open(const char *title, int32_t width, int32_t height, int32_t resizable);
+void eris_wgpu_window_close(void);
+int32_t eris_wgpu_window_is_open(void);
+void eris_wgpu_window_set_title(const char *title);
+void eris_wgpu_window_set_size(int32_t width, int32_t height);
+int32_t eris_wgpu_window_width(void);
+int32_t eris_wgpu_window_height(void);
+int32_t eris_wgpu_window_poll(void);
+int32_t eris_wgpu_window_event_count(void);
+int32_t eris_wgpu_window_event_type(int32_t idx);
+int32_t eris_wgpu_window_event_a(int32_t idx);
+int32_t eris_wgpu_window_event_b(int32_t idx);
+int32_t eris_wgpu_window_present(int32_t src_id);
+
+#ifdef __APPLE__
+/* Attach an external CAMetalLayer to eris-wgpu's swapchain surface on macOS. */
+int32_t eris_wgpu_surface_attach_metal_layer(void *metal_layer, int32_t width, int32_t height);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

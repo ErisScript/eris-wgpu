@@ -68,3 +68,50 @@ jobs:
             --link eris_wgpu --link wgpu_native \
             -o "$RUNNER_TEMP/test_wgpu"
           LD_LIBRARY_PATH="$WGPU_NATIVE_DIR/lib" "$RUNNER_TEMP/test_wgpu"
+
+  build-native-windows:
+    runs-on: windows-latest
+    env:
+      WGPU_VERSION: v29.0.1.1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download wgpu-native (Windows x64 MSVC)
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "wgpu-native"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP "wgpu.zip"
+          Invoke-WebRequest -Uri "https://github.com/gfx-rs/wgpu-native/releases/download/$env:WGPU_VERSION/wgpu-windows-x86_64-msvc-release.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          "WGPU_NATIVE_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build native wgpu library (/W4 /WX)
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Compile eris_wgpu.lib
+        shell: pwsh
+        run: |
+          & .\native\build.ps1 -WgpuDir $env:WGPU_NATIVE_DIR
+
+  build-native-macos:
+    runs-on: macos-latest
+    env:
+      WGPU_VERSION: v29.0.1.1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download wgpu-native (macOS arm64)
+        run: |
+          mkdir -p "$RUNNER_TEMP/wgpu-native"
+          curl -fSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-macos-aarch64-release.zip" \
+            -o "$RUNNER_TEMP/wgpu.zip"
+          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu-native"
+          echo "WGPU_NATIVE_DIR=$RUNNER_TEMP/wgpu-native" >> "$GITHUB_ENV"
+
+      - name: Build native wgpu library (-Wall -Wextra -Werror)
+        run: |
+          chmod +x native/build.sh
+          bash native/build.sh native/build/liberis_wgpu.a
