@@ -1,0 +1,344 @@
+// eris-wgpu — WebGPU (wgpu-native) 2D GPU rendering library for ErisScript.
+
+import { toU8 } from "std:bytes";
+import {
+  eris_wgpu_init,
+  eris_wgpu_shutdown,
+  eris_wgpu_print_adapter,
+  eris_wgpu_adapter_len,
+  eris_wgpu_adapter_u8,
+  eris_wgpu_image_create,
+  eris_wgpu_image_destroy,
+  eris_wgpu_image_width,
+  eris_wgpu_image_height,
+  eris_wgpu_image_clear,
+  eris_wgpu_image_set_pixel,
+  eris_wgpu_image_upload,
+  eris_wgpu_flush,
+  eris_wgpu_draw_image,
+  eris_wgpu_draw_rect,
+  eris_wgpu_draw_circle,
+  eris_wgpu_draw_line,
+  eris_wgpu_draw_text,
+  eris_wgpu_read_image,
+  eris_wgpu_read_u8,
+} from "c:eris_wgpu.h";
+
+export const ERIS_WGPU_VERSION: string = "0.1.0";
+
+// Blend modes
+export const WGPU_BLEND_SOURCE_OVER: int = 0;
+export const WGPU_BLEND_COPY: int = 1;
+export const WGPU_BLEND_LIGHTER: int = 2;
+
+// Sampling filters
+export const WGPU_FILTER_NEAREST: int = 0;
+export const WGPU_FILTER_LINEAR: int = 1;
+
+let gInitialized: bool = false;
+
+// --- Lifecycle & adapter ---
+export function wgpuInit(): void {
+  if (gInitialized) {
+    return;
+  }
+  unsafe {
+    const rc = eris_wgpu_init();
+    if (rc !== 0) {
+      throw new Error(`eris_wgpu_init failed with code ${rc}`);
+    }
+  }
+  gInitialized = true;
+}
+
+export function wgpuShutdown(): void {
+  if (!gInitialized) {
+    return;
+  }
+  unsafe {
+    eris_wgpu_shutdown();
+  }
+  gInitialized = false;
+}
+
+export function wgpuIsInitialized(): bool {
+  return gInitialized;
+}
+
+export function wgpuPrintAdapter(): void {
+  wgpuInit();
+  unsafe {
+    eris_wgpu_print_adapter();
+  }
+}
+
+export function wgpuAdapterInfo(): string {
+  wgpuInit();
+  let out = "";
+  unsafe {
+    const n = eris_wgpu_adapter_len();
+    for (let i = 0; i < n; i++) {
+      const b = eris_wgpu_adapter_u8(i) + 0;
+      if (b < 0) { break; }
+      out = out + String.fromCodePoint(b);
+    }
+  }
+  return out;
+}
+
+export function wgpuFlush(): void {
+  if (!gInitialized) { return; }
+  unsafe {
+    eris_wgpu_flush();
+  }
+}
+
+// --- Low-level GPU texture & draw wrappers (safe API, zero unsafe in callers) ---
+export function wgpuTextureCreate(width: int, height: int): int {
+  wgpuInit();
+  let id = -1;
+  unsafe {
+    id = eris_wgpu_image_create(width, height) + 0;
+  }
+  if (id <= 0) {
+    throw new Error(`eris_wgpu_image_create(${width}, ${height}) failed with code ${id}`);
+  }
+  return id;
+}
+
+export function wgpuTextureDestroy(id: int): void {
+  if (id <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_image_destroy(id);
+  }
+}
+
+export function wgpuTextureWidth(id: int): int {
+  if (id <= 0 || !gInitialized) { return 0; }
+  unsafe {
+    return eris_wgpu_image_width(id) + 0;
+  }
+}
+
+export function wgpuTextureHeight(id: int): int {
+  if (id <= 0 || !gInitialized) { return 0; }
+  unsafe {
+    return eris_wgpu_image_height(id) + 0;
+  }
+}
+
+export function wgpuTextureClear(id: int, r: float64, g: float64, b: float64, a: float64): void {
+  if (id <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_image_clear(id, r, g, b, a);
+  }
+}
+
+export function wgpuTextureSetPixel(id: int, x: int, y: int, r: int, g: int, b: int, a: int): void {
+  if (id <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_image_set_pixel(id, x, y, r, g, b, a);
+  }
+}
+
+export function wgpuTextureUpload(id: int): void {
+  if (id <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_image_upload(id);
+  }
+}
+
+export function wgpuTextureReadRgba(id: int): uint8[] {
+  if (id <= 0 || !gInitialized) { return []; }
+  const px: uint8[] = [];
+  unsafe {
+    eris_wgpu_flush();
+    const total = eris_wgpu_read_image(id) + 0;
+    if (total < 0) {
+      throw new Error(`eris_wgpu_read_image failed with code ${total}`);
+    }
+    for (let i = 0; i < total; i++) {
+      px.push(toU8(eris_wgpu_read_u8(i) + 0));
+    }
+  }
+  return px;
+}
+
+export function wgpuDrawTexturedQuad(
+  dstId: int, srcId: int,
+  sx: float64, sy: float64, sw: float64, sh: float64,
+  m00: float64, m01: float64, m02: float64,
+  m10: float64, m11: float64, m12: float64,
+  cr: float64, cg: float64, cb: float64, ca: float64,
+  blendMode: int, filterMode: int
+): void {
+  if (dstId <= 0 || srcId <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_draw_image(
+      dstId, srcId,
+      sx, sy, sw, sh,
+      m00, m01, m02,
+      m10, m11, m12,
+      cr, cg, cb, ca,
+      blendMode, filterMode
+    );
+  }
+}
+
+export function wgpuDrawRect(
+  dstId: int,
+  x: float64, y: float64, w: float64, h: float64,
+  r: float64, g: float64, b: float64, a: float64,
+  radius: float64, borderW: float64,
+  br: float64, bg: float64, bb: float64, ba: float64
+): void {
+  if (dstId <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_draw_rect(dstId, x, y, w, h, r, g, b, a, radius, borderW, br, bg, bb, ba);
+  }
+}
+
+export function wgpuDrawCircle(
+  dstId: int,
+  cx: float64, cy: float64, radius: float64,
+  r: float64, g: float64, b: float64, a: float64,
+  strokeW: float64
+): void {
+  if (dstId <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_draw_circle(dstId, cx, cy, radius, r, g, b, a, strokeW);
+  }
+}
+
+export function wgpuDrawLine(
+  dstId: int,
+  x0: float64, y0: float64, x1: float64, y1: float64,
+  width: float64,
+  r: float64, g: float64, b: float64, a: float64
+): void {
+  if (dstId <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_draw_line(dstId, x0, y0, x1, y1, width, r, g, b, a);
+  }
+}
+
+export function wgpuDrawText(
+  dstId: int,
+  x: float64, y: float64,
+  text: string,
+  scale: float64,
+  r: float64, g: float64, b: float64, a: float64
+): void {
+  if (dstId <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_draw_text(dstId, x, y, text, scale, r, g, b, a);
+  }
+}
+
+// --- High-level Surface wrapper for standalone users ---
+export class Surface {
+  id: int = -1;
+  w: int = 0;
+  h: int = 0;
+  disposed: bool = false;
+
+  constructor(id: int, w: int, h: int) {
+    this.id = id;
+    this.w = w;
+    this.h = h;
+  }
+
+  width(): int { return this.w; }
+  height(): int { return this.h; }
+
+  clear(r: float64, g: float64, b: float64, a: float64): void {
+    if (this.disposed) { return; }
+    wgpuTextureClear(this.id, r, g, b, a);
+  }
+
+  setPixel(x: int, y: int, r: int, g: int, b: int, a: int): void {
+    if (this.disposed) { return; }
+    wgpuTextureSetPixel(this.id, x, y, r, g, b, a);
+  }
+
+  upload(): void {
+    if (this.disposed) { return; }
+    wgpuTextureUpload(this.id);
+  }
+
+  drawSurface(
+    src: Surface,
+    sx: float64, sy: float64, sw: float64, sh: float64,
+    m00: float64, m01: float64, m02: float64,
+    m10: float64, m11: float64, m12: float64,
+    cr: float64, cg: float64, cb: float64, ca: float64,
+    blendMode: int, filterMode: int
+  ): void {
+    if (this.disposed || src.disposed) { return; }
+    wgpuDrawTexturedQuad(
+      this.id, src.id,
+      sx, sy, sw, sh,
+      m00, m01, m02,
+      m10, m11, m12,
+      cr, cg, cb, ca,
+      blendMode, filterMode
+    );
+  }
+
+  drawRect(
+    x: float64, y: float64, w: float64, h: float64,
+    r: float64, g: float64, b: float64, a: float64,
+    radius: float64, borderW: float64,
+    br: float64, bg: float64, bb: float64, ba: float64
+  ): void {
+    if (this.disposed) { return; }
+    wgpuDrawRect(this.id, x, y, w, h, r, g, b, a, radius, borderW, br, bg, bb, ba);
+  }
+
+  drawCircle(
+    cx: float64, cy: float64, radius: float64,
+    r: float64, g: float64, b: float64, a: float64,
+    strokeW: float64
+  ): void {
+    if (this.disposed) { return; }
+    wgpuDrawCircle(this.id, cx, cy, radius, r, g, b, a, strokeW);
+  }
+
+  drawLine(
+    x0: float64, y0: float64, x1: float64, y1: float64,
+    width: float64,
+    r: float64, g: float64, b: float64, a: float64
+  ): void {
+    if (this.disposed) { return; }
+    wgpuDrawLine(this.id, x0, y0, x1, y1, width, r, g, b, a);
+  }
+
+  drawText(
+    x: float64, y: float64,
+    text: string,
+    scale: float64,
+    r: float64, g: float64, b: float64, a: float64
+  ): void {
+    if (this.disposed) { return; }
+    wgpuDrawText(this.id, x, y, text, scale, r, g, b, a);
+  }
+
+  readRgba(): uint8[] {
+    if (this.disposed) { return []; }
+    return wgpuTextureReadRgba(this.id);
+  }
+
+  dispose(): void {
+    if (this.disposed) { return; }
+    wgpuTextureDestroy(this.id);
+    this.id = -1;
+    this.disposed = true;
+  }
+}
+
+export function newSurface(width: int, height: int): Surface {
+  const id = wgpuTextureCreate(width, height);
+  const aw = wgpuTextureWidth(id);
+  const ah = wgpuTextureHeight(id);
+  return new Surface(id, aw > 0 ? aw : width, ah > 0 ? ah : height);
+}

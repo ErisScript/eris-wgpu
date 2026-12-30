@@ -1,0 +1,10 @@
+[package]
+name = "eris-wgpu"
+version = "0.1.0"
+entry = "src/lib.ers"
+description = "WebGPU (wgpu-native) 2D GPU rendering library for ErisScript."
+license = "MIT"
+repository = "https://github.com/ErisScript/eris-wgpu"
+
+[build]
+include_dirs = ["native"]

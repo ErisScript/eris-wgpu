@@ -1,0 +1,99 @@
+// Tests for eris-wgpu — verifies wgpu-native initialization, texture clear+setPixel sync,
+// sprite blending (SourceOver / Copy / Lighter), SDF vector shapes, Z-order after text, and readback.
+
+import {
+  ERIS_WGPU_VERSION,
+  WGPU_BLEND_SOURCE_OVER, WGPU_BLEND_COPY, WGPU_BLEND_LIGHTER,
+  WGPU_FILTER_NEAREST, WGPU_FILTER_LINEAR,
+  wgpuInit, wgpuShutdown, wgpuIsInitialized, wgpuAdapterInfo,
+  Surface, newSurface,
+} from "../src/lib.ers";
+
+let passed: int = 0;
+
+function assertTrue(cond: bool, msg: string): void {
+  if (!cond) {
+    throw new Error(`ASSERT FAIL: ${msg}`);
+  }
+  passed = passed + 1;
+}
+
+function assertEqInt(actual: int, expected: int, msg: string): void {
+  if (actual !== expected) {
+    throw new Error(`ASSERT FAIL: ${msg} (got ${actual}, expected ${expected})`);
+  }
+  passed = passed + 1;
+}
+
+function pxAt(px: uint8[], w: int, x: int, y: int): [int, int, int, int] {
+  const idx = (y * w + x) * 4;
+  return [px[idx] + 0, px[idx + 1] + 0, px[idx + 2] + 0, px[idx + 3] + 0];
+}
+
+console.log(`eris-wgpu test suite v${ERIS_WGPU_VERSION}`);
+wgpuInit();
+assertTrue(wgpuIsInitialized(), "wgpu initialized");
+
+const adapter = wgpuAdapterInfo();
+console.log("adapter:", adapter);
+assertTrue(adapter.length > 0, "adapter name non-empty");
+
+const dst = newSurface(128, 128);
+assertEqInt(dst.width(), 128, "dst width");
+assertEqInt(dst.height(), 128, "dst height");
+
+// Verify clear() followed by setPixel() + upload() preserves the cleared background color
+dst.clear(0.0, 0.2, 0.4, 1.0);
+dst.setPixel(2, 2, 255, 255, 0, 255);
+dst.upload();
+const px0 = dst.readRgba();
+const [br, bg, bb, ba] = pxAt(px0, 128, 10, 10);
+assertTrue(br <= 2 && Math.abs(bg - 51) <= 2 && Math.abs(bb - 102) <= 2 && ba === 255, `clear preserved after setPixel+upload (got ${br},${bg},${bb},${ba})`);
+const [yr, yg, yb, ya] = pxAt(px0, 128, 2, 2);
+assertTrue(yr === 255 && yg === 255 && yb === 0 && ya === 255, "setPixel preserved");
+
+// Sprite blending tests (SourceOver, Lighter, Copy)
+const spr = newSurface(16, 16);
+for (let y = 0; y < 16; y++) {
+  for (let x = 0; x < 16; x++) {
+    spr.setPixel(x, y, 0, 220, 0, 255);
+  }
+}
+spr.upload();
+
+dst.clear(0.0, 0.0, 0.0, 1.0);
+dst.drawRect(20.0, 20.0, 40.0, 40.0, 0.4, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+// SourceOver
+dst.drawSurface(spr, 0.0, 0.0, 16.0, 16.0, 1.0, 0.0, 20.0, 0.0, 1.0, 20.0, 1.0, 1.0, 1.0, 1.0, WGPU_BLEND_SOURCE_OVER, WGPU_FILTER_NEAREST);
+// Lighter (additive over red rect)
+dst.drawSurface(spr, 0.0, 0.0, 16.0, 16.0, 1.0, 0.0, 40.0, 0.0, 1.0, 20.0, 1.0, 1.0, 1.0, 1.0, WGPU_BLEND_LIGHTER, WGPU_FILTER_LINEAR);
+// Copy
+dst.drawSurface(spr, 0.0, 0.0, 16.0, 16.0, 1.0, 0.0, 64.0, 0.0, 1.0, 20.0, 1.0, 1.0, 1.0, 1.0, WGPU_BLEND_COPY, WGPU_FILTER_NEAREST);
+
+const px1 = dst.readRgba();
+const [sr, sg, sb, _sa] = pxAt(px1, 128, 28, 28);
+assertTrue(sr <= 5 && sg > 200 && sb <= 5, `SourceOver green (got ${sr},${sg},${sb})`);
+const [ar, ag, _ab, _aa] = pxAt(px1, 128, 48, 28);
+assertTrue(ar > 90 && ag > 200, `Lighter additive red+green (got ${ar},${ag})`);
+const [cr, cg, cb, _ca] = pxAt(px1, 128, 72, 28);
+assertTrue(cr <= 5 && cg > 200 && cb <= 5, `Copy green (got ${cr},${cg},${cb})`);
+
+// Vector primitives & Z-order: draw text, then draw opaque blue rect ON TOP of text
+dst.clear(0.0, 0.0, 0.0, 1.0);
+dst.drawText(10.0, 10.0, "WWWW", 3.0, 1.0, 1.0, 1.0, 1.0);
+dst.drawRect(8.0, 8.0, 80.0, 30.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+dst.drawCircle(90.0, 90.0, 14.0, 1.0, 0.8, 0.1, 1.0, 0.0);
+dst.drawLine(10.0, 110.0, 110.0, 110.0, 4.0, 1.0, 1.0, 1.0, 1.0);
+const px2 = dst.readRgba();
+const [zr, zg, zb, _za] = pxAt(px2, 128, 16, 16);
+assertTrue(zr <= 5 && zg <= 5 && zb > 240, `rect drawn after text stays on top (got ${zr},${zg},${zb})`);
+const [cirR, cirG, cirB, _cirA] = pxAt(px2, 128, 90, 90);
+assertTrue(cirR > 240 && cirG > 190 && cirB < 40, `circle fill (got ${cirR},${cirG},${cirB})`);
+const [lr, lg, lb, _la] = pxAt(px2, 128, 60, 110);
+assertTrue(lr > 240 && lg > 240 && lb > 240, `line stroke (got ${lr},${lg},${lb})`);
+
+spr.dispose();
+dst.dispose();
+wgpuShutdown();
+assertTrue(!wgpuIsInitialized(), "wgpu shut down");
+console.log(`ALL OK (${passed} assertions)`);
