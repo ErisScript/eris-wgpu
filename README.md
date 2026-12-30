@@ -16,36 +16,50 @@ Reusable **`wgpu-native` (WebGPU)** 2D GPU rendering library for [ErisScript](ht
 - **Batched WGSL Vector SDF & Bitmap Text** — Rounded rectangles, borders, circles, stroked rings, capsule anti-aliased lines, and bitmap text with strict painter Z-order flushing.
 - **Safe ErisScript API** — Consumers never need `unsafe` blocks or direct C header bindings.
 
-## Install / インストール
+## Install (Zero C Compiler Required / C コンパイル不要)
+
+`eris-wgpu` ships precompiled bridge archives (`prebuilt/linux-x86_64/liberis_wgpu.a`, `prebuilt/windows-x86_64/eris_wgpu.lib`) and vendored headers for the pinned **`wgpu-native v29.0.1.1`** ABI in `native/vendor/webgpu/`. Full runtime bundles (including the pinned `wgpu-native` shared library) are mirrored on **this repository's GitHub Releases**, insulating users from breaking upstream `gfx-rs/wgpu-native` updates.
 
 ```bash
 eris search eris-wgpu
 eris install eris-wgpu
+
+WGPU_PKG_DIR="${ERIS_HOME:-$HOME/.eris}/store/registry/eris-wgpu-0.3.0"
+bash "$WGPU_PKG_DIR/scripts/fetch-prebuilt.sh"
 ```
 
-Download [`wgpu-native`](https://github.com/gfx-rs/wgpu-native/releases) (`v29.0.1.1`) and build the thin C bridge:
+On Windows PowerShell:
+
+```powershell
+& "$env:USERPROFILE\.eris\store\registry\eris-wgpu-0.3.0\scripts\fetch-prebuilt.ps1"
+```
+
+## Test / テスト
 
 ```bash
-export WGPU_NATIVE_DIR=/path/to/wgpu-native
+bash scripts/fetch-prebuilt.sh
+eris build tests/test_wgpu.ers --release \
+  -I native -I native/vendor \
+  -L prebuilt/linux-x86_64 \
+  --link eris_wgpu --link wgpu_native \
+  -o /tmp/test_wgpu
+LD_LIBRARY_PATH="prebuilt/linux-x86_64" /tmp/test_wgpu
+```
+
+<details>
+<summary>Optional: Rebuilding the C bridge from source</summary>
+
+```bash
 bash native/build.sh native/build/liberis_wgpu.a
 ```
 
 On Windows PowerShell:
 
 ```powershell
-.\native\build.ps1 -WgpuDir C:\path\to\wgpu-native
+.\native\build.ps1
 ```
 
-## Test / テスト
-
-```bash
-eris build tests/test_wgpu.ers --release \
-  -I "$WGPU_NATIVE_DIR/include" -I native \
-  -L "$WGPU_NATIVE_DIR/lib" -L native/build \
-  --link eris_wgpu --link wgpu_native \
-  -o /tmp/test_wgpu
-LD_LIBRARY_PATH="$WGPU_NATIVE_DIR/lib" /tmp/test_wgpu
-```
+</details>
 
 ## Used By / 利用プロジェクト
 

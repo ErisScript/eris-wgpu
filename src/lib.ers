@@ -55,7 +55,7 @@ import {
   eris_wgpu_window_present,
 } from "c:eris_wgpu.h";
 
-export const ERIS_WGPU_VERSION: string = "0.2.0";
+export const ERIS_WGPU_VERSION: string = "0.3.0";
 
 // All 13 Ebiten-compatible Porter-Duff / blend modes
 export const WGPU_BLEND_SOURCE_OVER: int = 0;
