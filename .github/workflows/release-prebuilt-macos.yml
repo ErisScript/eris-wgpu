@@ -1,0 +1,56 @@
+name: Release Prebuilt Binaries (macOS)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to upload macOS prebuilt archive to"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  package-macos-arm64:
+    runs-on: macos-latest
+    env:
+      WGPU_VERSION: v29.0.1.1
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Build liberis_wgpu.a using vendored headers
+        run: |
+          chmod +x native/build.sh
+          bash native/build.sh "$RUNNER_TEMP/stage/liberis_wgpu.a"
+
+      - name: Mirror pinned wgpu-native v29.0.1.1 runtime library
+        run: |
+          mkdir -p "$RUNNER_TEMP/wgpu-native" "$RUNNER_TEMP/stage/webgpu"
+          curl -fSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-macos-aarch64-release.zip" \
+            -o "$RUNNER_TEMP/wgpu.zip"
+          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu-native"
+          cp "$RUNNER_TEMP/wgpu-native/lib/libwgpu_native.dylib" "$RUNNER_TEMP/stage/"
+          cp native/eris_wgpu.h "$RUNNER_TEMP/stage/"
+          cp native/vendor/webgpu/*.h "$RUNNER_TEMP/stage/webgpu/"
+          cp native/vendor/webgpu/VERSION "$RUNNER_TEMP/stage/webgpu/"
+
+      - name: Pack tarball and SHA-256
+        run: |
+          tar -czf "$RUNNER_TEMP/eris-wgpu-prebuilt-macos-arm64.tar.gz" -C "$RUNNER_TEMP/stage" .
+          (cd "$RUNNER_TEMP" && shasum -a 256 eris-wgpu-prebuilt-macos-arm64.tar.gz > eris-wgpu-prebuilt-macos-arm64.tar.gz.sha256)
+
+      - name: Upload to GitHub Release
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            "$RUNNER_TEMP/eris-wgpu-prebuilt-macos-arm64.tar.gz" \
+            "$RUNNER_TEMP/eris-wgpu-prebuilt-macos-arm64.tar.gz.sha256" \
+            --clobber

@@ -9,3 +9,7 @@ eris.lock
 .eris/
 .eris-src/
 /tmp/
+!prebuilt/
+!prebuilt/**
+!prebuilt/**/*.a
+!prebuilt/**/*.lib

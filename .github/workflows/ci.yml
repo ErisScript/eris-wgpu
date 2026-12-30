@@ -39,42 +39,36 @@ jobs:
           unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu-native"
           echo "WGPU_NATIVE_DIR=$RUNNER_TEMP/wgpu-native" >> "$GITHUB_ENV"
 
-      - name: Build native wgpu library (-Wall -Wextra -Werror)
-        run: |
-          chmod +x native/build.sh
-          bash native/build.sh native/build/liberis_wgpu.a
-
-      - name: Build and run tests/test_wgpu.ers
+      - name: Test linking directly against prebuilt liberis_wgpu.a (no C compile)
         run: |
           "$ERIS_BIN" build "$GITHUB_WORKSPACE/tests/test_wgpu.ers" --release \
-            -I "$WGPU_NATIVE_DIR/include" -I "$GITHUB_WORKSPACE/native" \
-            -L "$WGPU_NATIVE_DIR/lib" -L "$GITHUB_WORKSPACE/native/build" \
+            -I "$GITHUB_WORKSPACE/native" -I "$GITHUB_WORKSPACE/native/vendor" \
+            -L "$WGPU_NATIVE_DIR/lib" -L "$GITHUB_WORKSPACE/prebuilt/linux-x86_64" \
             --link eris_wgpu --link wgpu_native \
             -o "$RUNNER_TEMP/test_wgpu"
           LD_LIBRARY_PATH="$WGPU_NATIVE_DIR/lib" "$RUNNER_TEMP/test_wgpu"
 
+      - name: Verify native/build.sh compiles cleanly against vendored headers (-Wall -Wextra -Werror)
+        run: |
+          chmod +x native/build.sh
+          bash native/build.sh "$RUNNER_TEMP/liberis_wgpu_check.a"
+
   build-native-windows:
     runs-on: windows-latest
-    env:
-      WGPU_VERSION: v29.0.1.1
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download wgpu-native (Windows x64 MSVC)
-        shell: pwsh
-        run: |
-          $dir = Join-Path $env:RUNNER_TEMP "wgpu-native"
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          $zip = Join-Path $env:RUNNER_TEMP "wgpu.zip"
-          Invoke-WebRequest -Uri "https://github.com/gfx-rs/wgpu-native/releases/download/$env:WGPU_VERSION/wgpu-windows-x86_64-msvc-release.zip" -OutFile $zip
-          Expand-Archive -Path $zip -DestinationPath $dir -Force
-          "WGPU_NATIVE_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Build native wgpu library (/W4 /WX)
+      - name: Setup MSVC (/W4 /WX)
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Compile eris_wgpu.lib
+      - name: Compile prebuilt/windows-x86_64/eris_wgpu.lib using vendored headers
         shell: pwsh
         run: |
-          & .\native\build.ps1 -WgpuDir $env:WGPU_NATIVE_DIR
+          & .\native\build.ps1 -Out prebuilt\windows-x86_64\eris_wgpu.lib
+
+      - name: Upload Windows prebuilt archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-windows-x86_64
+          path: prebuilt/windows-x86_64/eris_wgpu.lib
