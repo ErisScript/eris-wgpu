@@ -7,11 +7,11 @@
 extern "C" {
 #endif
 
-/* Initialize headless wgpu-native device, queue, sprite pipelines, vector SDF pipeline, and samplers.
+/* Initialize headless wgpu-native device, queue, sprite/triangle/shader pipelines, vector SDF pipeline, and samplers.
  * Returns 0 on success, negative error code on failure. */
 int32_t eris_wgpu_init(void);
 
-/* Shut down and release all wgpu-native resources and images. */
+/* Shut down and release all wgpu-native resources, images, and shaders. */
 void eris_wgpu_shutdown(void);
 
 /* Print active GPU adapter name to stdout. */
@@ -30,7 +30,7 @@ void eris_wgpu_image_destroy(int32_t id);
 int32_t eris_wgpu_image_width(int32_t id);
 int32_t eris_wgpu_image_height(int32_t id);
 
-/* Clear a GPU image using a real WebGPU render pass (RGBA in 0.0..1.0). */
+/* Clear a GPU image using a real WebGPU render pass (RGBA in 0.0..1.0) and sync CPU staging buffer. */
 void eris_wgpu_image_clear(int32_t id, double r, double g, double b, double a);
 
 /* Set a single RGBA pixel (0..255) in the image's CPU staging buffer (marks dirty). */
@@ -42,11 +42,14 @@ void eris_wgpu_image_upload(int32_t id);
 /* Flush any pending batched vector/text commands immediately. */
 void eris_wgpu_flush(void);
 
+/* 5x4 Color Matrix (ColorM) state for eris_wgpu_draw_image_cm and eris_wgpu_tri_draw.
+ * Output: c' = clamp(M * c + T, 0, 1). row in 0..3: (c0,c1,c2,c3) = row coeffs, c4 = translate. */
+void eris_wgpu_colorm_reset(void);
+void eris_wgpu_colorm_set_row(int32_t row, double c0, double c1, double c2, double c3, double c4);
+
 /* Draw a textured sub-rectangle of src_id onto dst_id with a 2x3 affine GeoM and ColorScale.
- * Matrix layout (Ebiten GeoM):
- *   x' = m00 * x + m01 * y + m02
- *   y' = m10 * x + m11 * y + m12
- * blend_mode: 0 = SourceOver, 1 = Copy, 2 = Lighter (additive)
+ * blend_mode: 0..12 (Ebiten Blend: SourceOver, Copy, Lighter, Clear, DestinationOver,
+ *   SourceIn, DestinationIn, SourceOut, DestinationOut, SourceAtop, DestinationAtop, Xor, Multiply)
  * filter_mode: 0 = Nearest, 1 = Linear */
 void eris_wgpu_draw_image(
     int32_t dst_id, int32_t src_id,
@@ -54,6 +57,55 @@ void eris_wgpu_draw_image(
     double m00, double m01, double m02,
     double m10, double m11, double m12,
     double cr, double cg, double cb, double ca,
+    int32_t blend_mode, int32_t filter_mode
+);
+
+/* Draw a textured sub-rectangle using the active 5x4 ColorM matrix. */
+void eris_wgpu_draw_image_cm(
+    int32_t dst_id, int32_t src_id,
+    double sx, double sy, double sw, double sh,
+    double m00, double m01, double m02,
+    double m10, double m11, double m12,
+    int32_t blend_mode, int32_t filter_mode
+);
+
+/* 2D Triangle Mesh pipeline (DrawTriangles).
+ * address_mode: 0 = ClampToZero, 1 = Repeat, 2 = ClampToEdge
+ * src_id <= 0 draws untextured vertex-colored triangles.
+ * use_colorm != 0 applies the active 5x4 ColorM matrix. */
+void eris_wgpu_tri_begin(void);
+void eris_wgpu_tri_vertex(
+    double dst_x, double dst_y,
+    double src_x, double src_y,
+    double r, double g, double b, double a
+);
+void eris_wgpu_tri_index(int32_t idx);
+void eris_wgpu_tri_draw(
+    int32_t dst_id, int32_t src_id,
+    int32_t blend_mode, int32_t filter_mode,
+    int32_t address_mode, int32_t use_colorm
+);
+
+/* Custom WGSL Fragment Shader API.
+ * wgsl_body must define:
+ *   fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32>
+ * Available globals inside eris_fragment:
+ *   su (ShaderU with dims, rect, row0, row1, u: array<vec4<f32>, 8>), samp, tex0, tex1.
+ * Returns shader handle >= 1, or negative on failure. */
+int32_t eris_wgpu_shader_create(const char *wgsl_body);
+void eris_wgpu_shader_destroy(int32_t shader_id);
+void eris_wgpu_shader_set_vec4(int32_t shader_id, int32_t slot, double x, double y, double z, double w);
+void eris_wgpu_draw_rect_shader(
+    int32_t dst_id, int32_t shader_id,
+    double w, double h,
+    int32_t src0_id, int32_t src1_id,
+    double m00, double m01, double m02,
+    double m10, double m11, double m12,
+    int32_t blend_mode, int32_t filter_mode
+);
+void eris_wgpu_draw_triangles_shader(
+    int32_t dst_id, int32_t shader_id,
+    int32_t src0_id, int32_t src1_id,
     int32_t blend_mode, int32_t filter_mode
 );
 

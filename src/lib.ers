@@ -15,7 +15,19 @@ import {
   eris_wgpu_image_set_pixel,
   eris_wgpu_image_upload,
   eris_wgpu_flush,
+  eris_wgpu_colorm_reset,
+  eris_wgpu_colorm_set_row,
   eris_wgpu_draw_image,
+  eris_wgpu_draw_image_cm,
+  eris_wgpu_tri_begin,
+  eris_wgpu_tri_vertex,
+  eris_wgpu_tri_index,
+  eris_wgpu_tri_draw,
+  eris_wgpu_shader_create,
+  eris_wgpu_shader_destroy,
+  eris_wgpu_shader_set_vec4,
+  eris_wgpu_draw_rect_shader,
+  eris_wgpu_draw_triangles_shader,
   eris_wgpu_draw_rect,
   eris_wgpu_draw_circle,
   eris_wgpu_draw_line,
@@ -26,14 +38,29 @@ import {
 
 export const ERIS_WGPU_VERSION: string = "0.1.0";
 
-// Blend modes
+// All 13 Ebiten-compatible Porter-Duff / blend modes
 export const WGPU_BLEND_SOURCE_OVER: int = 0;
 export const WGPU_BLEND_COPY: int = 1;
 export const WGPU_BLEND_LIGHTER: int = 2;
+export const WGPU_BLEND_CLEAR: int = 3;
+export const WGPU_BLEND_DESTINATION_OVER: int = 4;
+export const WGPU_BLEND_SOURCE_IN: int = 5;
+export const WGPU_BLEND_DESTINATION_IN: int = 6;
+export const WGPU_BLEND_SOURCE_OUT: int = 7;
+export const WGPU_BLEND_DESTINATION_OUT: int = 8;
+export const WGPU_BLEND_SOURCE_ATOP: int = 9;
+export const WGPU_BLEND_DESTINATION_ATOP: int = 10;
+export const WGPU_BLEND_XOR: int = 11;
+export const WGPU_BLEND_MULTIPLY: int = 12;
 
 // Sampling filters
 export const WGPU_FILTER_NEAREST: int = 0;
 export const WGPU_FILTER_LINEAR: int = 1;
+
+// Texture addressing modes for DrawTriangles
+export const WGPU_ADDRESS_CLAMP_TO_ZERO: int = 0;
+export const WGPU_ADDRESS_REPEAT: int = 1;
+export const WGPU_ADDRESS_CLAMP_TO_EDGE: int = 2;
 
 let gInitialized: bool = false;
 
@@ -90,6 +117,21 @@ export function wgpuFlush(): void {
   if (!gInitialized) { return; }
   unsafe {
     eris_wgpu_flush();
+  }
+}
+
+// --- 5x4 Color Matrix (ColorM) ---
+export function wgpuColorMReset(): void {
+  wgpuInit();
+  unsafe {
+    eris_wgpu_colorm_reset();
+  }
+}
+
+export function wgpuColorMSetRow(row: int, c0: float64, c1: float64, c2: float64, c3: float64, c4: float64): void {
+  wgpuInit();
+  unsafe {
+    eris_wgpu_colorm_set_row(row, c0, c1, c2, c3, c4);
   }
 }
 
@@ -185,6 +227,120 @@ export function wgpuDrawTexturedQuad(
   }
 }
 
+export function wgpuDrawTexturedQuadColorM(
+  dstId: int, srcId: int,
+  sx: float64, sy: float64, sw: float64, sh: float64,
+  m00: float64, m01: float64, m02: float64,
+  m10: float64, m11: float64, m12: float64,
+  blendMode: int, filterMode: int
+): void {
+  if (dstId <= 0 || srcId <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_draw_image_cm(
+      dstId, srcId,
+      sx, sy, sw, sh,
+      m00, m01, m02,
+      m10, m11, m12,
+      blendMode, filterMode
+    );
+  }
+}
+
+// --- 2D Triangle Mesh pipeline (DrawTriangles) ---
+export function wgpuTriBegin(): void {
+  wgpuInit();
+  unsafe {
+    eris_wgpu_tri_begin();
+  }
+}
+
+export function wgpuTriVertex(
+  dstX: float64, dstY: float64,
+  srcX: float64, srcY: float64,
+  r: float64, g: float64, b: float64, a: float64
+): void {
+  unsafe {
+    eris_wgpu_tri_vertex(dstX, dstY, srcX, srcY, r, g, b, a);
+  }
+}
+
+export function wgpuTriIndex(idx: int): void {
+  unsafe {
+    eris_wgpu_tri_index(idx);
+  }
+}
+
+export function wgpuTriDraw(
+  dstId: int, srcId: int,
+  blendMode: int, filterMode: int,
+  addressMode: int, useColorM: bool
+): void {
+  if (dstId <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_tri_draw(dstId, srcId, blendMode, filterMode, addressMode, useColorM ? 1 : 0);
+  }
+}
+
+// --- Custom WGSL Fragment Shader API ---
+export function wgpuShaderCreate(wgslBody: string): int {
+  wgpuInit();
+  let id = -1;
+  unsafe {
+    id = eris_wgpu_shader_create(wgslBody) + 0;
+  }
+  if (id <= 0) {
+    throw new Error(`eris_wgpu_shader_create failed with code ${id}`);
+  }
+  return id;
+}
+
+export function wgpuShaderDestroy(shaderId: int): void {
+  if (shaderId <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_shader_destroy(shaderId);
+  }
+}
+
+export function wgpuShaderSetVec4(shaderId: int, slot: int, x: float64, y: float64, z: float64, w: float64): void {
+  if (shaderId <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_shader_set_vec4(shaderId, slot, x, y, z, w);
+  }
+}
+
+export function wgpuDrawRectShader(
+  dstId: int, shaderId: int,
+  w: float64, h: float64,
+  src0Id: int, src1Id: int,
+  m00: float64, m01: float64, m02: float64,
+  m10: float64, m11: float64, m12: float64,
+  blendMode: int, filterMode: int
+): void {
+  if (dstId <= 0 || shaderId <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_draw_rect_shader(
+      dstId, shaderId,
+      w, h,
+      src0Id, src1Id,
+      m00, m01, m02,
+      m10, m11, m12,
+      blendMode, filterMode
+    );
+  }
+}
+
+export function wgpuDrawTrianglesShader(
+  dstId: int, shaderId: int,
+  src0Id: int, src1Id: int,
+  blendMode: int, filterMode: int
+): void {
+  if (dstId <= 0 || shaderId <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_draw_triangles_shader(dstId, shaderId, src0Id, src1Id, blendMode, filterMode);
+  }
+}
+
+// --- SDF Vector & Bitmap Text ---
 export function wgpuDrawRect(
   dstId: int,
   x: float64, y: float64, w: float64, h: float64,
@@ -235,6 +391,32 @@ export function wgpuDrawText(
   }
 }
 
+// --- High-level Shader wrapper ---
+export class WgpuShader {
+  id: int = -1;
+  disposed: bool = false;
+
+  constructor(id: int) {
+    this.id = id;
+  }
+
+  setVec4(slot: int, x: float64, y: float64, z: float64, w: float64): void {
+    if (this.disposed) { return; }
+    wgpuShaderSetVec4(this.id, slot, x, y, z, w);
+  }
+
+  dispose(): void {
+    if (this.disposed) { return; }
+    wgpuShaderDestroy(this.id);
+    this.id = -1;
+    this.disposed = true;
+  }
+}
+
+export function newWgpuShader(wgslBody: string): WgpuShader {
+  return new WgpuShader(wgpuShaderCreate(wgslBody));
+}
+
 // --- High-level Surface wrapper for standalone users ---
 export class Surface {
   id: int = -1;
@@ -281,6 +463,24 @@ export class Surface {
       m00, m01, m02,
       m10, m11, m12,
       cr, cg, cb, ca,
+      blendMode, filterMode
+    );
+  }
+
+  drawRectShader(
+    shader: WgpuShader,
+    w: float64, h: float64,
+    src0Id: int, src1Id: int,
+    m00: float64, m01: float64, m02: float64,
+    m10: float64, m11: float64, m12: float64,
+    blendMode: int, filterMode: int
+  ): void {
+    if (this.disposed || shader.disposed) { return; }
+    wgpuDrawRectShader(
+      this.id, shader.id,
+      w, h, src0Id, src1Id,
+      m00, m01, m02,
+      m10, m11, m12,
       blendMode, filterMode
     );
   }

@@ -1,11 +1,17 @@
 // Tests for eris-wgpu — verifies wgpu-native initialization, texture clear+setPixel sync,
-// sprite blending (SourceOver / Copy / Lighter), SDF vector shapes, Z-order after text, and readback.
+// 13 blend modes, 5x4 ColorM, DrawTriangles (untextured + Repeat + ClampToZero),
+// custom WGSL shaders, SDF vector shapes, Z-order after text, and readback.
 
 import {
   ERIS_WGPU_VERSION,
   WGPU_BLEND_SOURCE_OVER, WGPU_BLEND_COPY, WGPU_BLEND_LIGHTER,
+  WGPU_BLEND_CLEAR, WGPU_BLEND_MULTIPLY,
   WGPU_FILTER_NEAREST, WGPU_FILTER_LINEAR,
+  WGPU_ADDRESS_CLAMP_TO_ZERO, WGPU_ADDRESS_REPEAT,
   wgpuInit, wgpuShutdown, wgpuIsInitialized, wgpuAdapterInfo,
+  wgpuColorMReset, wgpuColorMSetRow, wgpuDrawTexturedQuadColorM,
+  wgpuTriBegin, wgpuTriVertex, wgpuTriIndex, wgpuTriDraw,
+  newWgpuShader,
   Surface, newSurface,
 } from "../src/lib.ers";
 
@@ -52,7 +58,7 @@ assertTrue(br <= 2 && Math.abs(bg - 51) <= 2 && Math.abs(bb - 102) <= 2 && ba ==
 const [yr, yg, yb, ya] = pxAt(px0, 128, 2, 2);
 assertTrue(yr === 255 && yg === 255 && yb === 0 && ya === 255, "setPixel preserved");
 
-// Sprite blending tests (SourceOver, Lighter, Copy)
+// Sprite blending tests (SourceOver, Lighter, Copy, Multiply, Clear)
 const spr = newSurface(16, 16);
 for (let y = 0; y < 16; y++) {
   for (let x = 0; x < 16; x++) {
@@ -63,12 +69,14 @@ spr.upload();
 
 dst.clear(0.0, 0.0, 0.0, 1.0);
 dst.drawRect(20.0, 20.0, 40.0, 40.0, 0.4, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-// SourceOver
 dst.drawSurface(spr, 0.0, 0.0, 16.0, 16.0, 1.0, 0.0, 20.0, 0.0, 1.0, 20.0, 1.0, 1.0, 1.0, 1.0, WGPU_BLEND_SOURCE_OVER, WGPU_FILTER_NEAREST);
-// Lighter (additive over red rect)
 dst.drawSurface(spr, 0.0, 0.0, 16.0, 16.0, 1.0, 0.0, 40.0, 0.0, 1.0, 20.0, 1.0, 1.0, 1.0, 1.0, WGPU_BLEND_LIGHTER, WGPU_FILTER_LINEAR);
-// Copy
 dst.drawSurface(spr, 0.0, 0.0, 16.0, 16.0, 1.0, 0.0, 64.0, 0.0, 1.0, 20.0, 1.0, 1.0, 1.0, 1.0, WGPU_BLEND_COPY, WGPU_FILTER_NEAREST);
+// Multiply white-ish background with green
+dst.drawRect(88.0, 20.0, 16.0, 16.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+dst.drawSurface(spr, 0.0, 0.0, 16.0, 16.0, 1.0, 0.0, 88.0, 0.0, 1.0, 20.0, 1.0, 1.0, 1.0, 1.0, WGPU_BLEND_MULTIPLY, WGPU_FILTER_NEAREST);
+// Clear blend wipes destination patch to (0,0,0,0)
+dst.drawSurface(spr, 0.0, 0.0, 16.0, 16.0, 1.0, 0.0, 108.0, 0.0, 1.0, 20.0, 1.0, 1.0, 1.0, 1.0, WGPU_BLEND_CLEAR, WGPU_FILTER_NEAREST);
 
 const px1 = dst.readRgba();
 const [sr, sg, sb, _sa] = pxAt(px1, 128, 28, 28);
@@ -77,6 +85,75 @@ const [ar, ag, _ab, _aa] = pxAt(px1, 128, 48, 28);
 assertTrue(ar > 90 && ag > 200, `Lighter additive red+green (got ${ar},${ag})`);
 const [cr, cg, cb, _ca] = pxAt(px1, 128, 72, 28);
 assertTrue(cr <= 5 && cg > 200 && cb <= 5, `Copy green (got ${cr},${cg},${cb})`);
+const [mr, mg, mb, _ma] = pxAt(px1, 128, 96, 28);
+assertTrue(mr <= 5 && mg > 200 && mb <= 5, `Multiply white*green (got ${mr},${mg},${mb})`);
+const [_clrR, _clrG, _clrB, clrA] = pxAt(px1, 128, 116, 28);
+assertEqInt(clrA, 0, "Clear blend alpha 0");
+
+// 5x4 ColorM invert: (0, 220/255, 0, 1) -> (255, 35, 255, 255)
+dst.clear(0.0, 0.0, 0.0, 1.0);
+wgpuColorMReset();
+wgpuColorMSetRow(0, -1.0, 0.0, 0.0, 0.0, 1.0);
+wgpuColorMSetRow(1, 0.0, -1.0, 0.0, 0.0, 1.0);
+wgpuColorMSetRow(2, 0.0, 0.0, -1.0, 0.0, 1.0);
+wgpuColorMSetRow(3, 0.0, 0.0, 0.0, 1.0, 0.0);
+wgpuDrawTexturedQuadColorM(dst.id, spr.id, 0.0, 0.0, 16.0, 16.0, 1.0, 0.0, 10.0, 0.0, 1.0, 10.0, WGPU_BLEND_SOURCE_OVER, WGPU_FILTER_NEAREST);
+wgpuColorMReset();
+const pxCm = dst.readRgba();
+const [cmr, cmg, cmb, _cma] = pxAt(pxCm, 128, 18, 18);
+assertTrue(cmr > 240 && cmg < 50 && cmb > 240, `ColorM invert green -> magenta (got ${cmr},${cmg},${cmb})`);
+
+// DrawTriangles untextured colored quad
+dst.clear(0.0, 0.0, 0.0, 1.0);
+wgpuTriBegin();
+wgpuTriVertex(10.0, 10.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0);
+wgpuTriVertex(50.0, 10.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0);
+wgpuTriVertex(50.0, 50.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0);
+wgpuTriVertex(10.0, 50.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0);
+wgpuTriIndex(0); wgpuTriIndex(1); wgpuTriIndex(2);
+wgpuTriIndex(0); wgpuTriIndex(2); wgpuTriIndex(3);
+wgpuTriDraw(dst.id, 0, WGPU_BLEND_SOURCE_OVER, WGPU_FILTER_NEAREST, WGPU_ADDRESS_CLAMP_TO_ZERO, false);
+const pxTri = dst.readRgba();
+const [tr, tg, tb, _ta] = pxAt(pxTri, 128, 30, 30);
+assertTrue(tr < 10 && Math.abs(tg - 128) < 10 && tb > 240, `DrawTriangles colored quad (got ${tr},${tg},${tb})`);
+
+// DrawTriangles textured Repeat vs ClampToZero
+const checker = newSurface(4, 4);
+for (let y = 0; y < 4; y++) {
+  for (let x = 0; x < 4; x++) {
+    if (x < 2) { checker.setPixel(x, y, 255, 0, 0, 255); }
+    else { checker.setPixel(x, y, 0, 0, 255, 255); }
+  }
+}
+checker.upload();
+dst.clear(0.0, 0.0, 0.0, 0.0);
+wgpuTriBegin();
+wgpuTriVertex(0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0);
+wgpuTriVertex(32.0, 0.0, 8.0, 0.0, 1.0, 1.0, 1.0, 1.0);
+wgpuTriVertex(32.0, 32.0, 8.0, 8.0, 1.0, 1.0, 1.0, 1.0);
+wgpuTriVertex(0.0, 32.0, 0.0, 8.0, 1.0, 1.0, 1.0, 1.0);
+wgpuTriIndex(0); wgpuTriIndex(1); wgpuTriIndex(2);
+wgpuTriIndex(0); wgpuTriIndex(2); wgpuTriIndex(3);
+wgpuTriDraw(dst.id, checker.id, WGPU_BLEND_COPY, WGPU_FILTER_NEAREST, WGPU_ADDRESS_REPEAT, false);
+const pxRep = dst.readRgba();
+const [rr, _rg, rb, _ra] = pxAt(pxRep, 128, 18, 8); // u=1.125 -> wraps into red half
+assertTrue(rr > 200 && rb < 40, `DrawTriangles Repeat wrap (got ${rr},${rb})`);
+
+dst.clear(0.0, 0.0, 0.0, 0.0);
+wgpuTriDraw(dst.id, checker.id, WGPU_BLEND_COPY, WGPU_FILTER_NEAREST, WGPU_ADDRESS_CLAMP_TO_ZERO, false);
+const pxCz = dst.readRgba();
+const [_czr, _czg, _czb, czA] = pxAt(pxCz, 128, 24, 8); // u>1 -> transparent
+assertEqInt(czA, 0, "DrawTriangles ClampToZero outside UV is transparent");
+
+// Custom WGSL fragment shader returning solid magenta modulated by su.u[0]
+const sh = newWgpuShader("fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n  return vec4<f32>(su.u[0].x, su.u[0].y, su.u[0].z, 1.0);\n}\n");
+sh.setVec4(0, 1.0, 0.0, 1.0, 1.0);
+dst.clear(0.0, 0.0, 0.0, 1.0);
+dst.drawRectShader(sh, 64.0, 64.0, 0, 0, 1.0, 0.0, 16.0, 0.0, 1.0, 16.0, WGPU_BLEND_SOURCE_OVER, WGPU_FILTER_LINEAR);
+const pxSh = dst.readRgba();
+const [shr, shg, shb, sha] = pxAt(pxSh, 128, 32, 32);
+assertTrue(shr > 240 && shg < 10 && shb > 240 && sha === 255, `Custom WGSL shader magenta (got ${shr},${shg},${shb},${sha})`);
+sh.dispose();
 
 // Vector primitives & Z-order: draw text, then draw opaque blue rect ON TOP of text
 dst.clear(0.0, 0.0, 0.0, 1.0);
@@ -92,6 +169,7 @@ assertTrue(cirR > 240 && cirG > 190 && cirB < 40, `circle fill (got ${cirR},${ci
 const [lr, lg, lb, _la] = pxAt(px2, 128, 60, 110);
 assertTrue(lr > 240 && lg > 240 && lb > 240, `line stroke (got ${lr},${lg},${lb})`);
 
+checker.dispose();
 spr.dispose();
 dst.dispose();
 wgpuShutdown();

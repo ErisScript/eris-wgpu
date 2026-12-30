@@ -6,11 +6,14 @@ Reusable **`wgpu-native` (WebGPU)** 2D GPU rendering library for [ErisScript](ht
 
 ## Features / 主な機能
 
-- **Headless WebGPU (`wgpu-native` v29) Device & Queue** — Adapter discovery, resource lifecycle, and clean shutdown.
-- **GPU Texture Pool (`WGPUTexture`)** — Up to 64 RGBA8 textures with CPU staging, dirty tracking, `clear()` CPU/GPU sync, `wgpuQueueWriteTexture` uploads, and `wgpuBufferMapAsync` readback.
-- **Textured Quad Sprite Pipeline** — 2×3 affine transforms, color tint/alpha scale, blend modes (`WGPU_BLEND_SOURCE_OVER`, `WGPU_BLEND_COPY`, `WGPU_BLEND_LIGHTER`), and samplers (`WGPU_FILTER_NEAREST`, `WGPU_FILTER_LINEAR`).
-- **Batched WGSL Vector SDF & 5×7 Bitmap Text** — Rounded rectangles, borders, circles, stroked rings, capsule anti-aliased lines, and bitmap text with strict painter Z-order flushing.
-- **Safe ErisScript API (`Surface` + Low-level helpers)** — Consumers never need `unsafe` blocks or direct C header bindings.
+- **Headless WebGPU (`wgpu-native` v29) Device & Queue** — Adapter discovery, resource lifecycle, built-in 1×1 white texture, and clean shutdown.
+- **GPU Texture Pool (`WGPUTexture`)** — Up to 256 RGBA8 textures with CPU staging, dirty tracking, `clear()` CPU/GPU sync, `wgpuQueueWriteTexture` uploads, and `wgpuBufferMapAsync` readback.
+- **All 13 Ebiten Blend Modes** — `SourceOver`, `Copy`, `Lighter`, `Clear`, `DestinationOver`, `SourceIn`, `DestinationIn`, `SourceOut`, `DestinationOut`, `SourceAtop`, `DestinationAtop`, `Xor`, `Multiply`.
+- **5×4 Color Matrix (`ColorM`)** — Full affine RGBA transformation on textured quads and triangles.
+- **2D Triangle Mesh Pipeline (`DrawTriangles`)** — Indexed vertex-colored & textured triangles with `ClampToZero`, `Repeat`, and `ClampToEdge` addressing.
+- **Custom WGSL Fragment Shaders** — `newWgpuShader`, `setVec4` (8 uniform slots), `drawRectShader`, and `drawTrianglesShader`.
+- **Batched WGSL Vector SDF & Bitmap Text** — Rounded rectangles, borders, circles, stroked rings, capsule anti-aliased lines, and bitmap text with strict painter Z-order flushing.
+- **Safe ErisScript API** — Consumers never need `unsafe` blocks or direct C header bindings.
 
 ## Install / インストール
 

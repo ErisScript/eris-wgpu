@@ -10,10 +10,12 @@
 #include "webgpu/webgpu.h"
 #include "webgpu/wgpu.h"
 
-#define ERIS_WGPU_MAX_IMAGES 64
-#define ERIS_WGPU_MAX_PRIMS  512
-#define ERIS_WGPU_MAX_SPANS  256
-#define ERIS_WGPU_MAX_CHARS  4096
+#define ERIS_WGPU_MAX_IMAGES  256
+#define ERIS_WGPU_MAX_SHADERS 64
+#define ERIS_WGPU_BLEND_COUNT 13
+#define ERIS_WGPU_MAX_PRIMS   512
+#define ERIS_WGPU_MAX_SPANS   256
+#define ERIS_WGPU_MAX_CHARS   4096
 
 typedef struct {
     int32_t in_use;
@@ -30,8 +32,44 @@ typedef struct {
     float sx, sy, sw, sh;
     float m00, m01, m02, pad0;
     float m10, m11, m12, pad1;
-    float cr, cg, cb, ca;
+    float cm0[4];
+    float cm1[4];
+    float cm2[4];
+    float cm3[4];
+    float cmt[4];
 } SpriteUniform;
+
+typedef struct {
+    float dst_x, dst_y;
+    float src_x, src_y;
+    float r, g, b, a;
+} ErisWgpuVertex;
+
+typedef struct {
+    float dst_w, dst_h, src_w, src_h;
+    float address_mode, use_tex, pad0, pad1;
+    float cm0[4];
+    float cm1[4];
+    float cm2[4];
+    float cm3[4];
+    float cmt[4];
+} TriUniform;
+
+typedef struct {
+    float dims[4]; /* dst_w, dst_h, src0_w, src0_h */
+    float rect[4]; /* w, h, src1_w, src1_h */
+    float row0[4]; /* m00, m01, m02, 0 */
+    float row1[4]; /* m10, m11, m12, 0 */
+    float u[8][4]; /* user vec4 uniforms 0..7 */
+} ShaderUniforms;
+
+typedef struct {
+    int32_t in_use;
+    WGPUShaderModule mod;
+    WGPURenderPipeline rect_pipes[ERIS_WGPU_BLEND_COUNT];
+    WGPURenderPipeline tri_pipes[ERIS_WGPU_BLEND_COUNT];
+    float u[8][4];
+} ErisWgpuShader;
 
 typedef struct {
     float width, height;
@@ -58,15 +96,46 @@ static WGPUAdapter g_adapter = NULL;
 static WGPUDevice g_device = NULL;
 static WGPUQueue g_queue = NULL;
 
+static WGPUTexture g_white_tex = NULL;
+static WGPUTextureView g_white_view = NULL;
+
 static WGPUShaderModule g_sprite_shader = NULL;
 static WGPUBindGroupLayout g_sprite_bgl = NULL;
 static WGPUPipelineLayout g_sprite_pl = NULL;
-static WGPURenderPipeline g_sprite_pipe_over = NULL;
-static WGPURenderPipeline g_sprite_pipe_copy = NULL;
-static WGPURenderPipeline g_sprite_pipe_add = NULL;
+static WGPURenderPipeline g_sprite_pipes[ERIS_WGPU_BLEND_COUNT];
 static WGPUBuffer g_sprite_ubuf = NULL;
 static WGPUSampler g_sampler_nearest = NULL;
 static WGPUSampler g_sampler_linear = NULL;
+
+static WGPUShaderModule g_tri_shader = NULL;
+static WGPUBindGroupLayout g_tri_bgl = NULL;
+static WGPUPipelineLayout g_tri_pl = NULL;
+static WGPURenderPipeline g_tri_pipes[ERIS_WGPU_BLEND_COUNT];
+static WGPUBuffer g_tri_ubuf = NULL;
+static WGPUBuffer g_tri_vbuf = NULL;
+static uint64_t g_tri_vbuf_cap = 0;
+static WGPUBuffer g_tri_ibuf = NULL;
+static uint64_t g_tri_ibuf_cap = 0;
+
+static ErisWgpuVertex *g_tri_verts = NULL;
+static uint32_t g_tri_vert_count = 0;
+static uint32_t g_tri_vert_cap = 0;
+static uint32_t *g_tri_indices = NULL;
+static uint32_t g_tri_idx_count = 0;
+static uint32_t g_tri_idx_cap = 0;
+
+static WGPUBindGroupLayout g_shader_bgl = NULL;
+static WGPUPipelineLayout g_shader_pl = NULL;
+static WGPUBuffer g_shader_ubuf = NULL;
+static ErisWgpuShader g_shaders[ERIS_WGPU_MAX_SHADERS];
+
+static float g_cm[4][4] = {
+    {1.0f, 0.0f, 0.0f, 0.0f},
+    {0.0f, 1.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 1.0f, 0.0f},
+    {0.0f, 0.0f, 0.0f, 1.0f},
+};
+static float g_cmt[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
 static WGPUShaderModule g_vec_shader = NULL;
 static WGPUBindGroupLayout g_vec_bgl = NULL;
@@ -199,7 +268,11 @@ static const char *SPRITE_WGSL =
 "  src: vec4<f32>,\n"
 "  m0: vec4<f32>,\n"
 "  m1: vec4<f32>,\n"
-"  color: vec4<f32>,\n"
+"  cm0: vec4<f32>,\n"
+"  cm1: vec4<f32>,\n"
+"  cm2: vec4<f32>,\n"
+"  cm3: vec4<f32>,\n"
+"  cmt: vec4<f32>,\n"
 "};\n"
 "@group(0) @binding(0) var<uniform> u: SpriteU;\n"
 "@group(0) @binding(1) var samp: sampler;\n"
@@ -227,7 +300,124 @@ static const char *SPRITE_WGSL =
 "}\n"
 "@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n"
 "  let t = textureSample(tex, samp, in.uv);\n"
-"  return t * u.color;\n"
+"  let r = dot(t, u.cm0) + u.cmt.x;\n"
+"  let g = dot(t, u.cm1) + u.cmt.y;\n"
+"  let b = dot(t, u.cm2) + u.cmt.z;\n"
+"  let a = dot(t, u.cm3) + u.cmt.w;\n"
+"  return clamp(vec4<f32>(r, g, b, a), vec4<f32>(0.0), vec4<f32>(1.0));\n"
+"}\n";
+
+static const char *TRI_WGSL =
+"struct TriU {\n"
+"  dims: vec4<f32>,\n"
+"  modes: vec4<f32>,\n"
+"  cm0: vec4<f32>,\n"
+"  cm1: vec4<f32>,\n"
+"  cm2: vec4<f32>,\n"
+"  cm3: vec4<f32>,\n"
+"  cmt: vec4<f32>,\n"
+"};\n"
+"@group(0) @binding(0) var<uniform> tu: TriU;\n"
+"@group(0) @binding(1) var samp: sampler;\n"
+"@group(0) @binding(2) var tex: texture_2d<f32>;\n"
+"struct VsIn {\n"
+"  @location(0) dst_pos: vec2<f32>,\n"
+"  @location(1) src_pos: vec2<f32>,\n"
+"  @location(2) color: vec4<f32>,\n"
+"};\n"
+"struct VsOut {\n"
+"  @builtin(position) pos: vec4<f32>,\n"
+"  @location(0) uv: vec2<f32>,\n"
+"  @location(1) color: vec4<f32>,\n"
+"};\n"
+"@vertex fn vs_main(in: VsIn) -> VsOut {\n"
+"  var out: VsOut;\n"
+"  let ndc_x = (in.dst_pos.x / tu.dims.x) * 2.0 - 1.0;\n"
+"  let ndc_y = 1.0 - (in.dst_pos.y / tu.dims.y) * 2.0;\n"
+"  out.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);\n"
+"  out.uv = vec2<f32>(in.src_pos.x / max(tu.dims.z, 1.0), in.src_pos.y / max(tu.dims.w, 1.0));\n"
+"  out.color = in.color;\n"
+"  return out;\n"
+"}\n"
+"@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n"
+"  var sample_uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));\n"
+"  let addr = tu.modes.x;\n"
+"  if (addr > 0.5 && addr < 1.5) {\n"
+"    sample_uv = fract(in.uv);\n"
+"  }\n"
+"  let tex_c = textureSample(tex, samp, sample_uv);\n"
+"  var c = in.color;\n"
+"  if (tu.modes.y > 0.5) {\n"
+"    c = tex_c * in.color;\n"
+"    if (addr < 0.5) {\n"
+"      if (in.uv.x < 0.0 || in.uv.x > 1.0 || in.uv.y < 0.0 || in.uv.y > 1.0) {\n"
+"        c = vec4<f32>(0.0);\n"
+"      }\n"
+"    }\n"
+"  }\n"
+"  let r = dot(c, tu.cm0) + tu.cmt.x;\n"
+"  let g = dot(c, tu.cm1) + tu.cmt.y;\n"
+"  let b = dot(c, tu.cm2) + tu.cmt.z;\n"
+"  let a = dot(c, tu.cm3) + tu.cmt.w;\n"
+"  return clamp(vec4<f32>(r, g, b, a), vec4<f32>(0.0), vec4<f32>(1.0));\n"
+"}\n";
+
+static const char *SHADER_PREFIX_WGSL =
+"struct ShaderU {\n"
+"  dims: vec4<f32>,\n"
+"  rect: vec4<f32>,\n"
+"  row0: vec4<f32>,\n"
+"  row1: vec4<f32>,\n"
+"  u: array<vec4<f32>, 8>,\n"
+"};\n"
+"@group(0) @binding(0) var<uniform> su: ShaderU;\n"
+"@group(0) @binding(1) var samp: sampler;\n"
+"@group(0) @binding(2) var tex0: texture_2d<f32>;\n"
+"@group(0) @binding(3) var tex1: texture_2d<f32>;\n"
+"struct VsIn {\n"
+"  @location(0) dst_pos: vec2<f32>,\n"
+"  @location(1) src_pos: vec2<f32>,\n"
+"  @location(2) color: vec4<f32>,\n"
+"};\n"
+"struct VsOut {\n"
+"  @builtin(position) pos: vec4<f32>,\n"
+"  @location(0) local_pos: vec2<f32>,\n"
+"  @location(1) uv: vec2<f32>,\n"
+"  @location(2) color: vec4<f32>,\n"
+"};\n";
+
+static const char *SHADER_SUFFIX_WGSL =
+"\n@vertex fn vs_rect(@builtin(vertex_index) vid: u32) -> VsOut {\n"
+"  var corners = array<vec2<f32>, 6>(\n"
+"    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),\n"
+"    vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0)\n"
+"  );\n"
+"  let c = corners[vid];\n"
+"  let lx = c.x * su.rect.x;\n"
+"  let ly = c.y * su.rect.y;\n"
+"  let dx = su.row0.x * lx + su.row0.y * ly + su.row0.z;\n"
+"  let dy = su.row1.x * lx + su.row1.y * ly + su.row1.z;\n"
+"  let ndc_x = (dx / su.dims.x) * 2.0 - 1.0;\n"
+"  let ndc_y = 1.0 - (dy / su.dims.y) * 2.0;\n"
+"  var out: VsOut;\n"
+"  out.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);\n"
+"  out.local_pos = vec2<f32>(lx, ly);\n"
+"  out.uv = c;\n"
+"  out.color = vec4<f32>(1.0);\n"
+"  return out;\n"
+"}\n"
+"@vertex fn vs_tri(in: VsIn) -> VsOut {\n"
+"  var out: VsOut;\n"
+"  let ndc_x = (in.dst_pos.x / su.dims.x) * 2.0 - 1.0;\n"
+"  let ndc_y = 1.0 - (in.dst_pos.y / su.dims.y) * 2.0;\n"
+"  out.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);\n"
+"  out.local_pos = in.dst_pos;\n"
+"  out.uv = vec2<f32>(in.src_pos.x / max(su.dims.z, 1.0), in.src_pos.y / max(su.dims.w, 1.0));\n"
+"  out.color = in.color;\n"
+"  return out;\n"
+"}\n"
+"@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {\n"
+"  return eris_fragment(in.local_pos, in.uv, in.color);\n"
 "}\n";
 
 static const char *VECTOR_WGSL =
@@ -378,31 +568,122 @@ static void on_map(WGPUMapAsyncStatus st, WGPUStringView msg, void *u1, void *u2
     req->done = 1;
 }
 
-static WGPURenderPipeline make_sprite_pipeline(int32_t blend_mode) {
-    WGPUBlendState bs;
-    memset(&bs, 0, sizeof(bs));
-    bs.color.operation = WGPUBlendOperation_Add;
-    bs.alpha.operation = WGPUBlendOperation_Add;
-    if (blend_mode == 1) {
-        /* Copy / Replace */
-        bs.color.srcFactor = WGPUBlendFactor_One;
-        bs.color.dstFactor = WGPUBlendFactor_Zero;
-        bs.alpha.srcFactor = WGPUBlendFactor_One;
-        bs.alpha.dstFactor = WGPUBlendFactor_Zero;
-    } else if (blend_mode == 2) {
-        /* Lighter / Additive */
-        bs.color.srcFactor = WGPUBlendFactor_SrcAlpha;
-        bs.color.dstFactor = WGPUBlendFactor_One;
-        bs.alpha.srcFactor = WGPUBlendFactor_One;
-        bs.alpha.dstFactor = WGPUBlendFactor_One;
-    } else {
-        /* SourceOver (standard alpha blending) */
-        bs.color.srcFactor = WGPUBlendFactor_SrcAlpha;
-        bs.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-        bs.alpha.srcFactor = WGPUBlendFactor_One;
-        bs.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+static void fill_blend_state(int32_t blend_mode, WGPUBlendState *bs) {
+    memset(bs, 0, sizeof(*bs));
+    bs->color.operation = WGPUBlendOperation_Add;
+    bs->alpha.operation = WGPUBlendOperation_Add;
+    switch (blend_mode) {
+        case 1: /* Copy */
+            bs->color.srcFactor = WGPUBlendFactor_One;
+            bs->color.dstFactor = WGPUBlendFactor_Zero;
+            bs->alpha.srcFactor = WGPUBlendFactor_One;
+            bs->alpha.dstFactor = WGPUBlendFactor_Zero;
+            break;
+        case 2: /* Lighter (Additive) */
+            bs->color.srcFactor = WGPUBlendFactor_SrcAlpha;
+            bs->color.dstFactor = WGPUBlendFactor_One;
+            bs->alpha.srcFactor = WGPUBlendFactor_One;
+            bs->alpha.dstFactor = WGPUBlendFactor_One;
+            break;
+        case 3: /* Clear */
+            bs->color.srcFactor = WGPUBlendFactor_Zero;
+            bs->color.dstFactor = WGPUBlendFactor_Zero;
+            bs->alpha.srcFactor = WGPUBlendFactor_Zero;
+            bs->alpha.dstFactor = WGPUBlendFactor_Zero;
+            break;
+        case 4: /* DestinationOver */
+            bs->color.srcFactor = WGPUBlendFactor_OneMinusDstAlpha;
+            bs->color.dstFactor = WGPUBlendFactor_One;
+            bs->alpha.srcFactor = WGPUBlendFactor_OneMinusDstAlpha;
+            bs->alpha.dstFactor = WGPUBlendFactor_One;
+            break;
+        case 5: /* SourceIn */
+            bs->color.srcFactor = WGPUBlendFactor_DstAlpha;
+            bs->color.dstFactor = WGPUBlendFactor_Zero;
+            bs->alpha.srcFactor = WGPUBlendFactor_DstAlpha;
+            bs->alpha.dstFactor = WGPUBlendFactor_Zero;
+            break;
+        case 6: /* DestinationIn */
+            bs->color.srcFactor = WGPUBlendFactor_Zero;
+            bs->color.dstFactor = WGPUBlendFactor_SrcAlpha;
+            bs->alpha.srcFactor = WGPUBlendFactor_Zero;
+            bs->alpha.dstFactor = WGPUBlendFactor_SrcAlpha;
+            break;
+        case 7: /* SourceOut */
+            bs->color.srcFactor = WGPUBlendFactor_OneMinusDstAlpha;
+            bs->color.dstFactor = WGPUBlendFactor_Zero;
+            bs->alpha.srcFactor = WGPUBlendFactor_OneMinusDstAlpha;
+            bs->alpha.dstFactor = WGPUBlendFactor_Zero;
+            break;
+        case 8: /* DestinationOut */
+            bs->color.srcFactor = WGPUBlendFactor_Zero;
+            bs->color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+            bs->alpha.srcFactor = WGPUBlendFactor_Zero;
+            bs->alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+            break;
+        case 9: /* SourceAtop */
+            bs->color.srcFactor = WGPUBlendFactor_DstAlpha;
+            bs->color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+            bs->alpha.srcFactor = WGPUBlendFactor_DstAlpha;
+            bs->alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+            break;
+        case 10: /* DestinationAtop */
+            bs->color.srcFactor = WGPUBlendFactor_OneMinusDstAlpha;
+            bs->color.dstFactor = WGPUBlendFactor_SrcAlpha;
+            bs->alpha.srcFactor = WGPUBlendFactor_OneMinusDstAlpha;
+            bs->alpha.dstFactor = WGPUBlendFactor_SrcAlpha;
+            break;
+        case 11: /* Xor */
+            bs->color.srcFactor = WGPUBlendFactor_OneMinusDstAlpha;
+            bs->color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+            bs->alpha.srcFactor = WGPUBlendFactor_OneMinusDstAlpha;
+            bs->alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+            break;
+        case 12: /* Multiply */
+            bs->color.srcFactor = WGPUBlendFactor_Dst;
+            bs->color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+            bs->alpha.srcFactor = WGPUBlendFactor_DstAlpha;
+            bs->alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+            break;
+        default: /* 0: SourceOver */
+            bs->color.srcFactor = WGPUBlendFactor_SrcAlpha;
+            bs->color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+            bs->alpha.srcFactor = WGPUBlendFactor_One;
+            bs->alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+            break;
     }
+}
 
+static int32_t clamp_blend(int32_t blend_mode) {
+    if (blend_mode < 0 || blend_mode >= ERIS_WGPU_BLEND_COUNT) return 0;
+    return blend_mode;
+}
+
+static void fill_vertex_layout(WGPUVertexAttribute attrs[3], WGPUVertexBufferLayout *vbl) {
+    memset(attrs, 0, sizeof(WGPUVertexAttribute) * 3);
+    attrs[0].format = WGPUVertexFormat_Float32x2;
+    attrs[0].offset = 0;
+    attrs[0].shaderLocation = 0;
+    attrs[1].format = WGPUVertexFormat_Float32x2;
+    attrs[1].offset = sizeof(float) * 2;
+    attrs[1].shaderLocation = 1;
+    attrs[2].format = WGPUVertexFormat_Float32x4;
+    attrs[2].offset = sizeof(float) * 4;
+    attrs[2].shaderLocation = 2;
+
+    memset(vbl, 0, sizeof(*vbl));
+    vbl->arrayStride = sizeof(ErisWgpuVertex);
+    vbl->stepMode = WGPUVertexStepMode_Vertex;
+    vbl->attributeCount = 3;
+    vbl->attributes = attrs;
+}
+
+static WGPURenderPipeline get_sprite_pipeline(int32_t blend_mode) {
+    int32_t bm = clamp_blend(blend_mode);
+    if (g_sprite_pipes[bm]) return g_sprite_pipes[bm];
+
+    WGPUBlendState bs;
+    fill_blend_state(bm, &bs);
     WGPUColorTargetState cts;
     memset(&cts, 0, sizeof(cts));
     cts.format = WGPUTextureFormat_RGBA8Unorm;
@@ -425,7 +706,122 @@ static WGPURenderPipeline make_sprite_pipeline(int32_t blend_mode) {
     rpd.multisample.count = 1;
     rpd.multisample.mask = 0xFFFFFFFFu;
     rpd.fragment = &fs;
-    return wgpuDeviceCreateRenderPipeline(g_device, &rpd);
+    g_sprite_pipes[bm] = wgpuDeviceCreateRenderPipeline(g_device, &rpd);
+    return g_sprite_pipes[bm];
+}
+
+static WGPURenderPipeline get_tri_pipeline(int32_t blend_mode) {
+    int32_t bm = clamp_blend(blend_mode);
+    if (g_tri_pipes[bm]) return g_tri_pipes[bm];
+
+    WGPUVertexAttribute attrs[3];
+    WGPUVertexBufferLayout vbl;
+    fill_vertex_layout(attrs, &vbl);
+
+    WGPUBlendState bs;
+    fill_blend_state(bm, &bs);
+    WGPUColorTargetState cts;
+    memset(&cts, 0, sizeof(cts));
+    cts.format = WGPUTextureFormat_RGBA8Unorm;
+    cts.blend = &bs;
+    cts.writeMask = WGPUColorWriteMask_All;
+
+    WGPUFragmentState fs;
+    memset(&fs, 0, sizeof(fs));
+    fs.module = g_tri_shader;
+    fs.entryPoint = sv("fs_main");
+    fs.targetCount = 1;
+    fs.targets = &cts;
+
+    WGPURenderPipelineDescriptor rpd;
+    memset(&rpd, 0, sizeof(rpd));
+    rpd.layout = g_tri_pl;
+    rpd.vertex.module = g_tri_shader;
+    rpd.vertex.entryPoint = sv("vs_main");
+    rpd.vertex.bufferCount = 1;
+    rpd.vertex.buffers = &vbl;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.multisample.count = 1;
+    rpd.multisample.mask = 0xFFFFFFFFu;
+    rpd.fragment = &fs;
+    g_tri_pipes[bm] = wgpuDeviceCreateRenderPipeline(g_device, &rpd);
+    return g_tri_pipes[bm];
+}
+
+static ErisWgpuShader *get_shader(int32_t shader_id) {
+    if (shader_id < 1 || shader_id > ERIS_WGPU_MAX_SHADERS) return NULL;
+    ErisWgpuShader *sh = &g_shaders[shader_id - 1];
+    return sh->in_use ? sh : NULL;
+}
+
+static WGPURenderPipeline get_shader_rect_pipe(ErisWgpuShader *sh, int32_t blend_mode) {
+    int32_t bm = clamp_blend(blend_mode);
+    if (sh->rect_pipes[bm]) return sh->rect_pipes[bm];
+
+    WGPUBlendState bs;
+    fill_blend_state(bm, &bs);
+    WGPUColorTargetState cts;
+    memset(&cts, 0, sizeof(cts));
+    cts.format = WGPUTextureFormat_RGBA8Unorm;
+    cts.blend = &bs;
+    cts.writeMask = WGPUColorWriteMask_All;
+
+    WGPUFragmentState fs;
+    memset(&fs, 0, sizeof(fs));
+    fs.module = sh->mod;
+    fs.entryPoint = sv("fs_main");
+    fs.targetCount = 1;
+    fs.targets = &cts;
+
+    WGPURenderPipelineDescriptor rpd;
+    memset(&rpd, 0, sizeof(rpd));
+    rpd.layout = g_shader_pl;
+    rpd.vertex.module = sh->mod;
+    rpd.vertex.entryPoint = sv("vs_rect");
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.multisample.count = 1;
+    rpd.multisample.mask = 0xFFFFFFFFu;
+    rpd.fragment = &fs;
+    sh->rect_pipes[bm] = wgpuDeviceCreateRenderPipeline(g_device, &rpd);
+    return sh->rect_pipes[bm];
+}
+
+static WGPURenderPipeline get_shader_tri_pipe(ErisWgpuShader *sh, int32_t blend_mode) {
+    int32_t bm = clamp_blend(blend_mode);
+    if (sh->tri_pipes[bm]) return sh->tri_pipes[bm];
+
+    WGPUVertexAttribute attrs[3];
+    WGPUVertexBufferLayout vbl;
+    fill_vertex_layout(attrs, &vbl);
+
+    WGPUBlendState bs;
+    fill_blend_state(bm, &bs);
+    WGPUColorTargetState cts;
+    memset(&cts, 0, sizeof(cts));
+    cts.format = WGPUTextureFormat_RGBA8Unorm;
+    cts.blend = &bs;
+    cts.writeMask = WGPUColorWriteMask_All;
+
+    WGPUFragmentState fs;
+    memset(&fs, 0, sizeof(fs));
+    fs.module = sh->mod;
+    fs.entryPoint = sv("fs_main");
+    fs.targetCount = 1;
+    fs.targets = &cts;
+
+    WGPURenderPipelineDescriptor rpd;
+    memset(&rpd, 0, sizeof(rpd));
+    rpd.layout = g_shader_pl;
+    rpd.vertex.module = sh->mod;
+    rpd.vertex.entryPoint = sv("vs_tri");
+    rpd.vertex.bufferCount = 1;
+    rpd.vertex.buffers = &vbl;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.multisample.count = 1;
+    rpd.multisample.mask = 0xFFFFFFFFu;
+    rpd.fragment = &fs;
+    sh->tri_pipes[bm] = wgpuDeviceCreateRenderPipeline(g_device, &rpd);
+    return sh->tri_pipes[bm];
 }
 
 int32_t eris_wgpu_init(void) {
@@ -511,10 +907,10 @@ int32_t eris_wgpu_init(void) {
     spld.bindGroupLayouts = &g_sprite_bgl;
     g_sprite_pl = wgpuDeviceCreatePipelineLayout(g_device, &spld);
 
-    g_sprite_pipe_over = make_sprite_pipeline(0);
-    g_sprite_pipe_copy = make_sprite_pipeline(1);
-    g_sprite_pipe_add  = make_sprite_pipeline(2);
-    if (!g_sprite_pipe_over || !g_sprite_pipe_copy || !g_sprite_pipe_add) return -6;
+    memset(g_sprite_pipes, 0, sizeof(g_sprite_pipes));
+    memset(g_tri_pipes, 0, sizeof(g_tri_pipes));
+    memset(g_shaders, 0, sizeof(g_shaders));
+    if (!get_sprite_pipeline(0) || !get_sprite_pipeline(1) || !get_sprite_pipeline(2)) return -6;
 
     WGPUBufferDescriptor bdesc;
     memset(&bdesc, 0, sizeof(bdesc));
@@ -644,16 +1040,149 @@ int32_t eris_wgpu_init(void) {
     g_vec_pipe = wgpuDeviceCreateRenderPipeline(g_device, &vrpd);
     if (!g_vec_pipe) return -8;
 
+    /* ---- Built-in 1x1 white texture (used for untextured tris & unused shader slots) ---- */
+    WGPUTextureDescriptor wtd;
+    memset(&wtd, 0, sizeof(wtd));
+    wtd.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    wtd.dimension = WGPUTextureDimension_2D;
+    wtd.size.width = 1;
+    wtd.size.height = 1;
+    wtd.size.depthOrArrayLayers = 1;
+    wtd.format = WGPUTextureFormat_RGBA8Unorm;
+    wtd.mipLevelCount = 1;
+    wtd.sampleCount = 1;
+    g_white_tex = wgpuDeviceCreateTexture(g_device, &wtd);
+    if (!g_white_tex) return -9;
+    uint8_t white_px[4] = {255, 255, 255, 255};
+    WGPUTexelCopyTextureInfo wdst;
+    memset(&wdst, 0, sizeof(wdst));
+    wdst.texture = g_white_tex;
+    wdst.aspect = WGPUTextureAspect_All;
+    WGPUTexelCopyBufferLayout wlay;
+    memset(&wlay, 0, sizeof(wlay));
+    wlay.bytesPerRow = 4;
+    wlay.rowsPerImage = 1;
+    WGPUExtent3D wext = {1, 1, 1};
+    wgpuQueueWriteTexture(g_queue, &wdst, white_px, 4, &wlay, &wext);
+    WGPUTextureViewDescriptor wtvd;
+    memset(&wtvd, 0, sizeof(wtvd));
+    wtvd.format = WGPUTextureFormat_RGBA8Unorm;
+    wtvd.dimension = WGPUTextureViewDimension_2D;
+    wtvd.mipLevelCount = 1;
+    wtvd.arrayLayerCount = 1;
+    g_white_view = wgpuTextureCreateView(g_white_tex, &wtvd);
+    if (!g_white_view) return -10;
+
+    /* ---- Triangle Mesh Pipeline ---- */
+    WGPUShaderSourceWGSL t_wgsl;
+    memset(&t_wgsl, 0, sizeof(t_wgsl));
+    t_wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    t_wgsl.code = sv(TRI_WGSL);
+    WGPUShaderModuleDescriptor t_smd;
+    memset(&t_smd, 0, sizeof(t_smd));
+    t_smd.nextInChain = &t_wgsl.chain;
+    t_smd.label = sv("eris_wgpu_tri_wgsl");
+    g_tri_shader = wgpuDeviceCreateShaderModule(g_device, &t_smd);
+    if (!g_tri_shader) return -11;
+
+    WGPUBindGroupLayoutEntry tbgle[3];
+    memset(tbgle, 0, sizeof(tbgle));
+    tbgle[0].binding = 0;
+    tbgle[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
+    tbgle[0].buffer.type = WGPUBufferBindingType_Uniform;
+    tbgle[1].binding = 1;
+    tbgle[1].visibility = WGPUShaderStage_Fragment;
+    tbgle[1].sampler.type = WGPUSamplerBindingType_Filtering;
+    tbgle[2].binding = 2;
+    tbgle[2].visibility = WGPUShaderStage_Fragment;
+    tbgle[2].texture.sampleType = WGPUTextureSampleType_Float;
+    tbgle[2].texture.viewDimension = WGPUTextureViewDimension_2D;
+    WGPUBindGroupLayoutDescriptor tbgld;
+    memset(&tbgld, 0, sizeof(tbgld));
+    tbgld.entryCount = 3;
+    tbgld.entries = tbgle;
+    g_tri_bgl = wgpuDeviceCreateBindGroupLayout(g_device, &tbgld);
+
+    WGPUPipelineLayoutDescriptor tpld;
+    memset(&tpld, 0, sizeof(tpld));
+    tpld.bindGroupLayoutCount = 1;
+    tpld.bindGroupLayouts = &g_tri_bgl;
+    g_tri_pl = wgpuDeviceCreatePipelineLayout(g_device, &tpld);
+
+    memset(&bdesc, 0, sizeof(bdesc));
+    bdesc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    bdesc.size = sizeof(TriUniform);
+    g_tri_ubuf = wgpuDeviceCreateBuffer(g_device, &bdesc);
+    if (!get_tri_pipeline(0)) return -12;
+
+    /* ---- Custom Shader Layout ---- */
+    WGPUBindGroupLayoutEntry cbgle[4];
+    memset(cbgle, 0, sizeof(cbgle));
+    cbgle[0].binding = 0;
+    cbgle[0].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
+    cbgle[0].buffer.type = WGPUBufferBindingType_Uniform;
+    cbgle[1].binding = 1;
+    cbgle[1].visibility = WGPUShaderStage_Fragment;
+    cbgle[1].sampler.type = WGPUSamplerBindingType_Filtering;
+    cbgle[2].binding = 2;
+    cbgle[2].visibility = WGPUShaderStage_Fragment;
+    cbgle[2].texture.sampleType = WGPUTextureSampleType_Float;
+    cbgle[2].texture.viewDimension = WGPUTextureViewDimension_2D;
+    cbgle[3].binding = 3;
+    cbgle[3].visibility = WGPUShaderStage_Fragment;
+    cbgle[3].texture.sampleType = WGPUTextureSampleType_Float;
+    cbgle[3].texture.viewDimension = WGPUTextureViewDimension_2D;
+    WGPUBindGroupLayoutDescriptor cbgld;
+    memset(&cbgld, 0, sizeof(cbgld));
+    cbgld.entryCount = 4;
+    cbgld.entries = cbgle;
+    g_shader_bgl = wgpuDeviceCreateBindGroupLayout(g_device, &cbgld);
+
+    WGPUPipelineLayoutDescriptor cpld;
+    memset(&cpld, 0, sizeof(cpld));
+    cpld.bindGroupLayoutCount = 1;
+    cpld.bindGroupLayouts = &g_shader_bgl;
+    g_shader_pl = wgpuDeviceCreatePipelineLayout(g_device, &cpld);
+
+    memset(&bdesc, 0, sizeof(bdesc));
+    bdesc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    bdesc.size = sizeof(ShaderUniforms);
+    g_shader_ubuf = wgpuDeviceCreateBuffer(g_device, &bdesc);
+
     return 0;
 }
 
 void eris_wgpu_shutdown(void) {
     eris_wgpu_flush();
+    for (int32_t i = 1; i <= ERIS_WGPU_MAX_SHADERS; i++) {
+        eris_wgpu_shader_destroy(i);
+    }
     for (int32_t i = 1; i <= ERIS_WGPU_MAX_IMAGES; i++) {
         eris_wgpu_image_destroy(i);
     }
     free(g_read_rgba);
     g_read_rgba = NULL; g_read_len = 0; g_read_cap = 0;
+    free(g_tri_verts);
+    g_tri_verts = NULL; g_tri_vert_count = 0; g_tri_vert_cap = 0;
+    free(g_tri_indices);
+    g_tri_indices = NULL; g_tri_idx_count = 0; g_tri_idx_cap = 0;
+
+    if (g_shader_ubuf) { wgpuBufferRelease(g_shader_ubuf); g_shader_ubuf = NULL; }
+    if (g_shader_pl) { wgpuPipelineLayoutRelease(g_shader_pl); g_shader_pl = NULL; }
+    if (g_shader_bgl) { wgpuBindGroupLayoutRelease(g_shader_bgl); g_shader_bgl = NULL; }
+
+    if (g_tri_ibuf) { wgpuBufferRelease(g_tri_ibuf); g_tri_ibuf = NULL; g_tri_ibuf_cap = 0; }
+    if (g_tri_vbuf) { wgpuBufferRelease(g_tri_vbuf); g_tri_vbuf = NULL; g_tri_vbuf_cap = 0; }
+    if (g_tri_ubuf) { wgpuBufferRelease(g_tri_ubuf); g_tri_ubuf = NULL; }
+    for (int i = 0; i < ERIS_WGPU_BLEND_COUNT; i++) {
+        if (g_tri_pipes[i]) { wgpuRenderPipelineRelease(g_tri_pipes[i]); g_tri_pipes[i] = NULL; }
+    }
+    if (g_tri_pl) { wgpuPipelineLayoutRelease(g_tri_pl); g_tri_pl = NULL; }
+    if (g_tri_bgl) { wgpuBindGroupLayoutRelease(g_tri_bgl); g_tri_bgl = NULL; }
+    if (g_tri_shader) { wgpuShaderModuleRelease(g_tri_shader); g_tri_shader = NULL; }
+
+    if (g_white_view) { wgpuTextureViewRelease(g_white_view); g_white_view = NULL; }
+    if (g_white_tex) { wgpuTextureRelease(g_white_tex); g_white_tex = NULL; }
 
     if (g_vec_pipe) { wgpuRenderPipelineRelease(g_vec_pipe); g_vec_pipe = NULL; }
     if (g_vec_pl) { wgpuPipelineLayoutRelease(g_vec_pl); g_vec_pl = NULL; }
@@ -669,9 +1198,9 @@ void eris_wgpu_shutdown(void) {
     if (g_sampler_linear) { wgpuSamplerRelease(g_sampler_linear); g_sampler_linear = NULL; }
     if (g_sampler_nearest) { wgpuSamplerRelease(g_sampler_nearest); g_sampler_nearest = NULL; }
     if (g_sprite_ubuf) { wgpuBufferRelease(g_sprite_ubuf); g_sprite_ubuf = NULL; }
-    if (g_sprite_pipe_add) { wgpuRenderPipelineRelease(g_sprite_pipe_add); g_sprite_pipe_add = NULL; }
-    if (g_sprite_pipe_copy) { wgpuRenderPipelineRelease(g_sprite_pipe_copy); g_sprite_pipe_copy = NULL; }
-    if (g_sprite_pipe_over) { wgpuRenderPipelineRelease(g_sprite_pipe_over); g_sprite_pipe_over = NULL; }
+    for (int i = 0; i < ERIS_WGPU_BLEND_COUNT; i++) {
+        if (g_sprite_pipes[i]) { wgpuRenderPipelineRelease(g_sprite_pipes[i]); g_sprite_pipes[i] = NULL; }
+    }
     if (g_sprite_pl) { wgpuPipelineLayoutRelease(g_sprite_pl); g_sprite_pl = NULL; }
     if (g_sprite_bgl) { wgpuBindGroupLayoutRelease(g_sprite_bgl); g_sprite_bgl = NULL; }
     if (g_sprite_shader) { wgpuShaderModuleRelease(g_sprite_shader); g_sprite_shader = NULL; }
@@ -928,12 +1457,30 @@ void eris_wgpu_image_upload(int32_t id) {
     img->dirty = 0;
 }
 
-void eris_wgpu_draw_image(
+void eris_wgpu_colorm_reset(void) {
+    memset(g_cm, 0, sizeof(g_cm));
+    g_cm[0][0] = 1.0f;
+    g_cm[1][1] = 1.0f;
+    g_cm[2][2] = 1.0f;
+    g_cm[3][3] = 1.0f;
+    memset(g_cmt, 0, sizeof(g_cmt));
+}
+
+void eris_wgpu_colorm_set_row(int32_t row, double c0, double c1, double c2, double c3, double c4) {
+    if (row < 0 || row > 3) return;
+    g_cm[row][0] = (float)c0;
+    g_cm[row][1] = (float)c1;
+    g_cm[row][2] = (float)c2;
+    g_cm[row][3] = (float)c3;
+    g_cmt[row] = (float)c4;
+}
+
+static void draw_image_internal(
     int32_t dst_id, int32_t src_id,
     double sx, double sy, double sw, double sh,
     double m00, double m01, double m02,
     double m10, double m11, double m12,
-    double cr, double cg, double cb, double ca,
+    const float cm0[4], const float cm1[4], const float cm2[4], const float cm3[4], const float cmt[4],
     int32_t blend_mode, int32_t filter_mode
 ) {
     if (dst_id == src_id) return;
@@ -956,7 +1503,11 @@ void eris_wgpu_draw_image(
     u.sh = (float)sh;
     u.m00 = (float)m00; u.m01 = (float)m01; u.m02 = (float)m02;
     u.m10 = (float)m10; u.m11 = (float)m11; u.m12 = (float)m12;
-    u.cr = (float)cr; u.cg = (float)cg; u.cb = (float)cb; u.ca = (float)ca;
+    memcpy(u.cm0, cm0, sizeof(float) * 4);
+    memcpy(u.cm1, cm1, sizeof(float) * 4);
+    memcpy(u.cm2, cm2, sizeof(float) * 4);
+    memcpy(u.cm3, cm3, sizeof(float) * 4);
+    memcpy(u.cmt, cmt, sizeof(float) * 4);
     wgpuQueueWriteBuffer(g_queue, g_sprite_ubuf, 0, &u, sizeof(u));
 
     WGPUBindGroupEntry bge[3];
@@ -977,9 +1528,8 @@ void eris_wgpu_draw_image(
     bgd.entries = bge;
     WGPUBindGroup bg = wgpuDeviceCreateBindGroup(g_device, &bgd);
 
-    WGPURenderPipeline pipe = g_sprite_pipe_over;
-    if (blend_mode == 1) pipe = g_sprite_pipe_copy;
-    else if (blend_mode == 2) pipe = g_sprite_pipe_add;
+    WGPURenderPipeline pipe = get_sprite_pipeline(blend_mode);
+    if (!pipe) { wgpuBindGroupRelease(bg); return; }
 
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
     WGPURenderPassColorAttachment att;
@@ -998,6 +1548,391 @@ void eris_wgpu_draw_image(
     wgpuRenderPassEncoderSetPipeline(pass, pipe);
     wgpuRenderPassEncoderSetBindGroup(pass, 0, bg, 0, NULL);
     wgpuRenderPassEncoderDraw(pass, 6, 1, 0, 0);
+    wgpuRenderPassEncoderEnd(pass);
+    wgpuRenderPassEncoderRelease(pass);
+
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, NULL);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(g_queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+    wgpuBindGroupRelease(bg);
+}
+
+void eris_wgpu_draw_image(
+    int32_t dst_id, int32_t src_id,
+    double sx, double sy, double sw, double sh,
+    double m00, double m01, double m02,
+    double m10, double m11, double m12,
+    double cr, double cg, double cb, double ca,
+    int32_t blend_mode, int32_t filter_mode
+) {
+    float cm0[4] = {(float)cr, 0.0f, 0.0f, 0.0f};
+    float cm1[4] = {0.0f, (float)cg, 0.0f, 0.0f};
+    float cm2[4] = {0.0f, 0.0f, (float)cb, 0.0f};
+    float cm3[4] = {0.0f, 0.0f, 0.0f, (float)ca};
+    float cmt[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    draw_image_internal(dst_id, src_id, sx, sy, sw, sh, m00, m01, m02, m10, m11, m12, cm0, cm1, cm2, cm3, cmt, blend_mode, filter_mode);
+}
+
+void eris_wgpu_draw_image_cm(
+    int32_t dst_id, int32_t src_id,
+    double sx, double sy, double sw, double sh,
+    double m00, double m01, double m02,
+    double m10, double m11, double m12,
+    int32_t blend_mode, int32_t filter_mode
+) {
+    draw_image_internal(dst_id, src_id, sx, sy, sw, sh, m00, m01, m02, m10, m11, m12, g_cm[0], g_cm[1], g_cm[2], g_cm[3], g_cmt, blend_mode, filter_mode);
+}
+
+static int upload_tri_buffers(void) {
+    if (g_tri_vert_count == 0 || g_tri_idx_count == 0) return 0;
+    uint64_t vbytes = (uint64_t)g_tri_vert_count * sizeof(ErisWgpuVertex);
+    uint64_t ibytes = (uint64_t)g_tri_idx_count * sizeof(uint32_t);
+    uint64_t v_aligned = (vbytes + 15u) & ~15u;
+    uint64_t i_aligned = (ibytes + 15u) & ~15u;
+
+    if (!g_tri_vbuf || g_tri_vbuf_cap < v_aligned) {
+        if (g_tri_vbuf) wgpuBufferRelease(g_tri_vbuf);
+        uint64_t cap = v_aligned < 4096u ? 4096u : v_aligned * 2u;
+        WGPUBufferDescriptor bd;
+        memset(&bd, 0, sizeof(bd));
+        bd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
+        bd.size = cap;
+        g_tri_vbuf = wgpuDeviceCreateBuffer(g_device, &bd);
+        g_tri_vbuf_cap = g_tri_vbuf ? cap : 0;
+    }
+    if (!g_tri_ibuf || g_tri_ibuf_cap < i_aligned) {
+        if (g_tri_ibuf) wgpuBufferRelease(g_tri_ibuf);
+        uint64_t cap = i_aligned < 4096u ? 4096u : i_aligned * 2u;
+        WGPUBufferDescriptor bd;
+        memset(&bd, 0, sizeof(bd));
+        bd.usage = WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst;
+        bd.size = cap;
+        g_tri_ibuf = wgpuDeviceCreateBuffer(g_device, &bd);
+        g_tri_ibuf_cap = g_tri_ibuf ? cap : 0;
+    }
+    if (!g_tri_vbuf || !g_tri_ibuf) return 0;
+    wgpuQueueWriteBuffer(g_queue, g_tri_vbuf, 0, g_tri_verts, (size_t)vbytes);
+    wgpuQueueWriteBuffer(g_queue, g_tri_ibuf, 0, g_tri_indices, (size_t)ibytes);
+    return 1;
+}
+
+void eris_wgpu_tri_begin(void) {
+    g_tri_vert_count = 0;
+    g_tri_idx_count = 0;
+}
+
+void eris_wgpu_tri_vertex(
+    double dst_x, double dst_y,
+    double src_x, double src_y,
+    double r, double g, double b, double a
+) {
+    if (g_tri_vert_count >= g_tri_vert_cap) {
+        uint32_t ncap = g_tri_vert_cap == 0 ? 256u : g_tri_vert_cap * 2u;
+        ErisWgpuVertex *nv = (ErisWgpuVertex *)realloc(g_tri_verts, (size_t)ncap * sizeof(ErisWgpuVertex));
+        if (!nv) return;
+        g_tri_verts = nv;
+        g_tri_vert_cap = ncap;
+    }
+    ErisWgpuVertex *v = &g_tri_verts[g_tri_vert_count++];
+    v->dst_x = (float)dst_x;
+    v->dst_y = (float)dst_y;
+    v->src_x = (float)src_x;
+    v->src_y = (float)src_y;
+    v->r = (float)r;
+    v->g = (float)g;
+    v->b = (float)b;
+    v->a = (float)a;
+}
+
+void eris_wgpu_tri_index(int32_t idx) {
+    if (idx < 0) return;
+    if (g_tri_idx_count >= g_tri_idx_cap) {
+        uint32_t ncap = g_tri_idx_cap == 0 ? 512u : g_tri_idx_cap * 2u;
+        uint32_t *ni = (uint32_t *)realloc(g_tri_indices, (size_t)ncap * sizeof(uint32_t));
+        if (!ni) return;
+        g_tri_indices = ni;
+        g_tri_idx_cap = ncap;
+    }
+    g_tri_indices[g_tri_idx_count++] = (uint32_t)idx;
+}
+
+void eris_wgpu_tri_draw(
+    int32_t dst_id, int32_t src_id,
+    int32_t blend_mode, int32_t filter_mode,
+    int32_t address_mode, int32_t use_colorm
+) {
+    ErisWgpuImage *dst = get_img(dst_id);
+    if (!dst || !g_device || g_tri_vert_count == 0 || g_tri_idx_count == 0) return;
+    ErisWgpuImage *src = (src_id > 0 && src_id != dst_id) ? get_img(src_id) : NULL;
+    eris_wgpu_flush();
+    if (src && src->dirty) eris_wgpu_image_upload(src_id);
+    if (dst->dirty) eris_wgpu_image_upload(dst_id);
+    if (!upload_tri_buffers()) return;
+
+    TriUniform tu;
+    memset(&tu, 0, sizeof(tu));
+    tu.dst_w = (float)dst->width;
+    tu.dst_h = (float)dst->height;
+    tu.src_w = src ? (float)src->width : 1.0f;
+    tu.src_h = src ? (float)src->height : 1.0f;
+    tu.address_mode = (float)address_mode;
+    tu.use_tex = src ? 1.0f : 0.0f;
+    if (use_colorm) {
+        memcpy(tu.cm0, g_cm[0], sizeof(float) * 4);
+        memcpy(tu.cm1, g_cm[1], sizeof(float) * 4);
+        memcpy(tu.cm2, g_cm[2], sizeof(float) * 4);
+        memcpy(tu.cm3, g_cm[3], sizeof(float) * 4);
+        memcpy(tu.cmt, g_cmt, sizeof(float) * 4);
+    } else {
+        tu.cm0[0] = 1.0f; tu.cm1[1] = 1.0f; tu.cm2[2] = 1.0f; tu.cm3[3] = 1.0f;
+    }
+    wgpuQueueWriteBuffer(g_queue, g_tri_ubuf, 0, &tu, sizeof(tu));
+
+    WGPUBindGroupEntry bge[3];
+    memset(bge, 0, sizeof(bge));
+    bge[0].binding = 0;
+    bge[0].buffer = g_tri_ubuf;
+    bge[0].offset = 0;
+    bge[0].size = sizeof(TriUniform);
+    bge[1].binding = 1;
+    bge[1].sampler = (filter_mode == 1) ? g_sampler_linear : g_sampler_nearest;
+    bge[2].binding = 2;
+    bge[2].textureView = src ? src->view : g_white_view;
+
+    WGPUBindGroupDescriptor bgd;
+    memset(&bgd, 0, sizeof(bgd));
+    bgd.layout = g_tri_bgl;
+    bgd.entryCount = 3;
+    bgd.entries = bge;
+    WGPUBindGroup bg = wgpuDeviceCreateBindGroup(g_device, &bgd);
+
+    WGPURenderPipeline pipe = get_tri_pipeline(blend_mode);
+    if (!pipe) { wgpuBindGroupRelease(bg); return; }
+
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
+    WGPURenderPassColorAttachment att;
+    memset(&att, 0, sizeof(att));
+    att.view = dst->view;
+    att.loadOp = WGPULoadOp_Load;
+    att.storeOp = WGPUStoreOp_Store;
+    att.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+    WGPURenderPassDescriptor rpd;
+    memset(&rpd, 0, sizeof(rpd));
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &att;
+
+    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(pass, pipe);
+    wgpuRenderPassEncoderSetBindGroup(pass, 0, bg, 0, NULL);
+    wgpuRenderPassEncoderSetVertexBuffer(pass, 0, g_tri_vbuf, 0, (uint64_t)g_tri_vert_count * sizeof(ErisWgpuVertex));
+    wgpuRenderPassEncoderSetIndexBuffer(pass, g_tri_ibuf, WGPUIndexFormat_Uint32, 0, (uint64_t)g_tri_idx_count * sizeof(uint32_t));
+    wgpuRenderPassEncoderDrawIndexed(pass, g_tri_idx_count, 1, 0, 0, 0);
+    wgpuRenderPassEncoderEnd(pass);
+    wgpuRenderPassEncoderRelease(pass);
+
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, NULL);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(g_queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+    wgpuBindGroupRelease(bg);
+}
+
+int32_t eris_wgpu_shader_create(const char *wgsl_body) {
+    if (!g_device) {
+        if (eris_wgpu_init() != 0) return -1;
+    }
+    if (!wgsl_body || wgsl_body[0] == '\0') return -2;
+    int slot = -1;
+    for (int i = 0; i < ERIS_WGPU_MAX_SHADERS; i++) {
+        if (!g_shaders[i].in_use) { slot = i; break; }
+    }
+    if (slot < 0) return -3;
+
+    size_t lp = strlen(SHADER_PREFIX_WGSL);
+    size_t lb = strlen(wgsl_body);
+    size_t ls = strlen(SHADER_SUFFIX_WGSL);
+    char *full = (char *)malloc(lp + lb + ls + 2u);
+    if (!full) return -4;
+    memcpy(full, SHADER_PREFIX_WGSL, lp);
+    memcpy(full + lp, wgsl_body, lb);
+    memcpy(full + lp + lb, SHADER_SUFFIX_WGSL, ls);
+    full[lp + lb + ls] = '\0';
+
+    WGPUShaderSourceWGSL src_wgsl;
+    memset(&src_wgsl, 0, sizeof(src_wgsl));
+    src_wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    src_wgsl.code = sv(full);
+    WGPUShaderModuleDescriptor smd;
+    memset(&smd, 0, sizeof(smd));
+    smd.nextInChain = &src_wgsl.chain;
+    smd.label = sv("eris_wgpu_custom_shader");
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(g_device, &smd);
+    free(full);
+    if (!mod) return -5;
+
+    memset(&g_shaders[slot], 0, sizeof(ErisWgpuShader));
+    g_shaders[slot].in_use = 1;
+    g_shaders[slot].mod = mod;
+    return slot + 1;
+}
+
+void eris_wgpu_shader_destroy(int32_t shader_id) {
+    ErisWgpuShader *sh = get_shader(shader_id);
+    if (!sh) return;
+    for (int i = 0; i < ERIS_WGPU_BLEND_COUNT; i++) {
+        if (sh->rect_pipes[i]) wgpuRenderPipelineRelease(sh->rect_pipes[i]);
+        if (sh->tri_pipes[i]) wgpuRenderPipelineRelease(sh->tri_pipes[i]);
+    }
+    if (sh->mod) wgpuShaderModuleRelease(sh->mod);
+    memset(sh, 0, sizeof(*sh));
+}
+
+void eris_wgpu_shader_set_vec4(int32_t shader_id, int32_t slot, double x, double y, double z, double w) {
+    ErisWgpuShader *sh = get_shader(shader_id);
+    if (!sh || slot < 0 || slot >= 8) return;
+    sh->u[slot][0] = (float)x;
+    sh->u[slot][1] = (float)y;
+    sh->u[slot][2] = (float)z;
+    sh->u[slot][3] = (float)w;
+}
+
+void eris_wgpu_draw_rect_shader(
+    int32_t dst_id, int32_t shader_id,
+    double w, double h,
+    int32_t src0_id, int32_t src1_id,
+    double m00, double m01, double m02,
+    double m10, double m11, double m12,
+    int32_t blend_mode, int32_t filter_mode
+) {
+    ErisWgpuImage *dst = get_img(dst_id);
+    ErisWgpuShader *sh = get_shader(shader_id);
+    if (!dst || !sh || !g_device) return;
+    ErisWgpuImage *s0 = (src0_id > 0 && src0_id != dst_id) ? get_img(src0_id) : NULL;
+    ErisWgpuImage *s1 = (src1_id > 0 && src1_id != dst_id) ? get_img(src1_id) : NULL;
+    eris_wgpu_flush();
+    if (s0 && s0->dirty) eris_wgpu_image_upload(src0_id);
+    if (s1 && s1->dirty) eris_wgpu_image_upload(src1_id);
+    if (dst->dirty) eris_wgpu_image_upload(dst_id);
+
+    ShaderUniforms su;
+    memset(&su, 0, sizeof(su));
+    su.dims[0] = (float)dst->width;
+    su.dims[1] = (float)dst->height;
+    su.dims[2] = s0 ? (float)s0->width : 1.0f;
+    su.dims[3] = s0 ? (float)s0->height : 1.0f;
+    su.rect[0] = (float)w;
+    su.rect[1] = (float)h;
+    su.rect[2] = s1 ? (float)s1->width : 1.0f;
+    su.rect[3] = s1 ? (float)s1->height : 1.0f;
+    su.row0[0] = (float)m00; su.row0[1] = (float)m01; su.row0[2] = (float)m02;
+    su.row1[0] = (float)m10; su.row1[1] = (float)m11; su.row1[2] = (float)m12;
+    memcpy(su.u, sh->u, sizeof(su.u));
+    wgpuQueueWriteBuffer(g_queue, g_shader_ubuf, 0, &su, sizeof(su));
+
+    WGPUBindGroupEntry bge[4];
+    memset(bge, 0, sizeof(bge));
+    bge[0].binding = 0; bge[0].buffer = g_shader_ubuf; bge[0].size = sizeof(ShaderUniforms);
+    bge[1].binding = 1; bge[1].sampler = (filter_mode == 1) ? g_sampler_linear : g_sampler_nearest;
+    bge[2].binding = 2; bge[2].textureView = s0 ? s0->view : g_white_view;
+    bge[3].binding = 3; bge[3].textureView = s1 ? s1->view : g_white_view;
+    WGPUBindGroupDescriptor bgd;
+    memset(&bgd, 0, sizeof(bgd));
+    bgd.layout = g_shader_bgl;
+    bgd.entryCount = 4;
+    bgd.entries = bge;
+    WGPUBindGroup bg = wgpuDeviceCreateBindGroup(g_device, &bgd);
+
+    WGPURenderPipeline pipe = get_shader_rect_pipe(sh, blend_mode);
+    if (!pipe) { wgpuBindGroupRelease(bg); return; }
+
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
+    WGPURenderPassColorAttachment att;
+    memset(&att, 0, sizeof(att));
+    att.view = dst->view;
+    att.loadOp = WGPULoadOp_Load;
+    att.storeOp = WGPUStoreOp_Store;
+    att.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+    WGPURenderPassDescriptor rpd;
+    memset(&rpd, 0, sizeof(rpd));
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &att;
+
+    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(pass, pipe);
+    wgpuRenderPassEncoderSetBindGroup(pass, 0, bg, 0, NULL);
+    wgpuRenderPassEncoderDraw(pass, 6, 1, 0, 0);
+    wgpuRenderPassEncoderEnd(pass);
+    wgpuRenderPassEncoderRelease(pass);
+
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, NULL);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(g_queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+    wgpuBindGroupRelease(bg);
+}
+
+void eris_wgpu_draw_triangles_shader(
+    int32_t dst_id, int32_t shader_id,
+    int32_t src0_id, int32_t src1_id,
+    int32_t blend_mode, int32_t filter_mode
+) {
+    ErisWgpuImage *dst = get_img(dst_id);
+    ErisWgpuShader *sh = get_shader(shader_id);
+    if (!dst || !sh || !g_device || g_tri_vert_count == 0 || g_tri_idx_count == 0) return;
+    ErisWgpuImage *s0 = (src0_id > 0 && src0_id != dst_id) ? get_img(src0_id) : NULL;
+    ErisWgpuImage *s1 = (src1_id > 0 && src1_id != dst_id) ? get_img(src1_id) : NULL;
+    eris_wgpu_flush();
+    if (s0 && s0->dirty) eris_wgpu_image_upload(src0_id);
+    if (s1 && s1->dirty) eris_wgpu_image_upload(src1_id);
+    if (dst->dirty) eris_wgpu_image_upload(dst_id);
+    if (!upload_tri_buffers()) return;
+
+    ShaderUniforms su;
+    memset(&su, 0, sizeof(su));
+    su.dims[0] = (float)dst->width;
+    su.dims[1] = (float)dst->height;
+    su.dims[2] = s0 ? (float)s0->width : 1.0f;
+    su.dims[3] = s0 ? (float)s0->height : 1.0f;
+    su.rect[2] = s1 ? (float)s1->width : 1.0f;
+    su.rect[3] = s1 ? (float)s1->height : 1.0f;
+    memcpy(su.u, sh->u, sizeof(su.u));
+    wgpuQueueWriteBuffer(g_queue, g_shader_ubuf, 0, &su, sizeof(su));
+
+    WGPUBindGroupEntry bge[4];
+    memset(bge, 0, sizeof(bge));
+    bge[0].binding = 0; bge[0].buffer = g_shader_ubuf; bge[0].size = sizeof(ShaderUniforms);
+    bge[1].binding = 1; bge[1].sampler = (filter_mode == 1) ? g_sampler_linear : g_sampler_nearest;
+    bge[2].binding = 2; bge[2].textureView = s0 ? s0->view : g_white_view;
+    bge[3].binding = 3; bge[3].textureView = s1 ? s1->view : g_white_view;
+    WGPUBindGroupDescriptor bgd;
+    memset(&bgd, 0, sizeof(bgd));
+    bgd.layout = g_shader_bgl;
+    bgd.entryCount = 4;
+    bgd.entries = bge;
+    WGPUBindGroup bg = wgpuDeviceCreateBindGroup(g_device, &bgd);
+
+    WGPURenderPipeline pipe = get_shader_tri_pipe(sh, blend_mode);
+    if (!pipe) { wgpuBindGroupRelease(bg); return; }
+
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
+    WGPURenderPassColorAttachment att;
+    memset(&att, 0, sizeof(att));
+    att.view = dst->view;
+    att.loadOp = WGPULoadOp_Load;
+    att.storeOp = WGPUStoreOp_Store;
+    att.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+    WGPURenderPassDescriptor rpd;
+    memset(&rpd, 0, sizeof(rpd));
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &att;
+
+    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(pass, pipe);
+    wgpuRenderPassEncoderSetBindGroup(pass, 0, bg, 0, NULL);
+    wgpuRenderPassEncoderSetVertexBuffer(pass, 0, g_tri_vbuf, 0, (uint64_t)g_tri_vert_count * sizeof(ErisWgpuVertex));
+    wgpuRenderPassEncoderSetIndexBuffer(pass, g_tri_ibuf, WGPUIndexFormat_Uint32, 0, (uint64_t)g_tri_idx_count * sizeof(uint32_t));
+    wgpuRenderPassEncoderDrawIndexed(pass, g_tri_idx_count, 1, 0, 0, 0);
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
 
