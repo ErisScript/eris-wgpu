@@ -1,0 +1,30 @@
+name: CI (macOS)
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-native-macos:
+    runs-on: macos-latest
+    env:
+      WGPU_VERSION: v29.0.1.1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download wgpu-native (macOS arm64)
+        run: |
+          mkdir -p "$RUNNER_TEMP/wgpu-native"
+          curl -fSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-macos-aarch64-release.zip" \
+            -o "$RUNNER_TEMP/wgpu.zip"
+          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu-native"
+          echo "WGPU_NATIVE_DIR=$RUNNER_TEMP/wgpu-native" >> "$GITHUB_ENV"
+
+      - name: Build native wgpu library (-Wall -Wextra -Werror)
+        run: |
+          chmod +x native/build.sh
+          bash native/build.sh native/build/liberis_wgpu.a

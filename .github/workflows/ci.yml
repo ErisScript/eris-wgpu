@@ -10,7 +10,7 @@ jobs:
   test-linux:
     runs-on: ubuntu-24.04
     env:
-      ERIS_VERSION: v1.3.1
+      ERIS_VERSION: v1.3.2
       WGPU_VERSION: v29.0.1.1
     steps:
       - name: Checkout repository
@@ -21,27 +21,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential libvulkan1 mesa-vulkan-drivers curl unzip ca-certificates
 
-      - name: Download ErisScript compiler package
+      - name: Download ErisScript v1.3.2 All-in-One compiler package
         run: |
           mkdir -p "$RUNNER_TEMP/eris"
           curl -fSL "https://github.com/ErisScript/erisscript/releases/download/${ERIS_VERSION}/erisscript-linux-x64.tar.gz" \
             -o "$RUNNER_TEMP/eris.tar.gz"
           tar -xzf "$RUNNER_TEMP/eris.tar.gz" -C "$RUNNER_TEMP/eris"
           ERIS_BIN="$(find "$RUNNER_TEMP/eris" -type f -name eris | head -n 1)"
-          ERIS_PKG="$(dirname "$(dirname "$ERIS_BIN")")"
           chmod +x "$ERIS_BIN"
           echo "ERIS_BIN=$ERIS_BIN" >> "$GITHUB_ENV"
-          echo "ERIS_PKG=$ERIS_PKG" >> "$GITHUB_ENV"
-
-      - name: Sparse checkout ErisScript std and runtime sources (v1.3.1)
-        uses: actions/checkout@v4
-        with:
-          repository: ErisScript/erisscript
-          ref: v1.3.1
-          path: .eris-src
-          sparse-checkout: |
-            std
-            selfhost/runtime
 
       - name: Download wgpu-native
         run: |
@@ -57,10 +45,6 @@ jobs:
           bash native/build.sh native/build/liberis_wgpu.a
 
       - name: Build and run tests/test_wgpu.ers
-        working-directory: .eris-src
-        env:
-          ERIS_RUNTIME: ${{ env.ERIS_PKG }}/lib/liberis_rt_self.a
-          ERIS_C_INCLUDE: ${{ github.workspace }}/.eris-src/selfhost:/usr/include
         run: |
           "$ERIS_BIN" build "$GITHUB_WORKSPACE/tests/test_wgpu.ers" --release \
             -I "$WGPU_NATIVE_DIR/include" -I "$GITHUB_WORKSPACE/native" \
@@ -94,24 +78,3 @@ jobs:
         shell: pwsh
         run: |
           & .\native\build.ps1 -WgpuDir $env:WGPU_NATIVE_DIR
-
-  build-native-macos:
-    runs-on: macos-latest
-    env:
-      WGPU_VERSION: v29.0.1.1
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download wgpu-native (macOS arm64)
-        run: |
-          mkdir -p "$RUNNER_TEMP/wgpu-native"
-          curl -fSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-macos-aarch64-release.zip" \
-            -o "$RUNNER_TEMP/wgpu.zip"
-          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu-native"
-          echo "WGPU_NATIVE_DIR=$RUNNER_TEMP/wgpu-native" >> "$GITHUB_ENV"
-
-      - name: Build native wgpu library (-Wall -Wextra -Werror)
-        run: |
-          chmod +x native/build.sh
-          bash native/build.sh native/build/liberis_wgpu.a
