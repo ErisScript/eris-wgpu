@@ -1,0 +1,11 @@
+native/build/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.lib
+eris.lock
+.eris/
+.eris-src/
+/tmp/
