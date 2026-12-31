@@ -1,0 +1,147 @@
+// Tests for the eris-wgpu 3D Mesh API (Roadmap #33, slice 1):
+// depth-tested indexed meshes with an MVP uniform, rendered into a
+// surface and verified pixel-exactly on the real GPU.
+// - Depth proof: a near quad drawn FIRST still wins over a far quad
+//   drawn second at the overlap (painter's algorithm would fail this).
+// - Cube: per-face colors identify which face the camera sees at
+//   several Y rotations, proving perspective + rotation + depth.
+
+import {
+  ERIS_WGPU_VERSION,
+  wgpuInit,
+  wgpuShutdown,
+  wgpuAdapterInfo,
+  wgpuDrawCallCount,
+  wgpuResetDrawCallCount,
+  newSurface,
+  Surface,
+  Mesh3D,
+  Mesh3DBuilder,
+  newCubeMesh3D,
+  mat4Identity,
+  mat4Multiply,
+  mat4Translate,
+  mat4RotateY,
+  mat4Perspective,
+  mat4TransformPoint,
+} from "../src/lib.ers";
+
+let passed: int = 0;
+
+function assertTrue(cond: bool, msg: string): void {
+  if (!cond) {
+    throw new Error(`ASSERT FAIL: ${msg}`);
+  }
+  passed = passed + 1;
+}
+
+function assertNear(actual: float64, expected: float64, eps: float64, msg: string): void {
+  if (Math.abs(actual - expected) > eps) {
+    throw new Error(`ASSERT FAIL: ${msg} (got ${actual}, expected ${expected})`);
+  }
+  passed = passed + 1;
+}
+
+function pxAt(px: uint8[], w: int, x: int, y: int): [int, int, int, int] {
+  const idx = (y * w + x) * 4;
+  return [px[idx] + 0, px[idx + 1] + 0, px[idx + 2] + 0, px[idx + 3] + 0];
+}
+
+function assertPixel(px: uint8[], w: int, x: int, y: int, r: int, g: int, b: int, msg: string): void {
+  const [pr, pg, pb, _pa] = pxAt(px, w, x, y);
+  if (pr !== r || pg !== g || pb !== b) {
+    throw new Error(`ASSERT FAIL: ${msg} at (${x},${y}) got (${pr},${pg},${pb}), expected (${r},${g},${b})`);
+  }
+  passed = passed + 1;
+}
+
+function quadMesh(half: float64, z: float64, r: float64, g: float64, b: float64): Mesh3D {
+  const bd = new Mesh3DBuilder();
+  bd.vertex(0.0 - half, 0.0 - half, z, r, g, b);
+  bd.vertex(half, 0.0 - half, z, r, g, b);
+  bd.vertex(half, half, z, r, g, b);
+  bd.vertex(0.0 - half, half, z, r, g, b);
+  bd.triangle(0, 1, 2);
+  bd.triangle(0, 2, 3);
+  return bd.build();
+}
+
+console.log(`eris-wgpu mesh3d test (lib v${ERIS_WGPU_VERSION})`);
+wgpuInit();
+console.log(`adapter: ${wgpuAdapterInfo()}`);
+
+const proj = mat4Perspective(Math.PI / 3.0, 1.0, 0.1, 100.0);
+
+// CPU-side matrix sanity: identity keeps a point, perspective projects
+// the cube front-face center to NDC (0, 0, 0..1).
+const idp = mat4TransformPoint(mat4Identity(), 0.25, -0.5, 0.75);
+assertNear(idp[0], 0.25, 0.000001, "identity transform x");
+assertNear(idp[1], -0.5, 0.000001, "identity transform y");
+const view = mat4Translate(0.0, 0.0, -4.0);
+const projC = mat4TransformPoint(mat4Multiply(proj, view), 0.0, 0.0, 1.0);
+assertNear(projC[0], 0.0, 0.000001, "projected center x");
+assertNear(projC[1], 0.0, 0.000001, "projected center y");
+assertTrue(projC[2] > 0.0 && projC[2] < 1.0, `projected center z in (0,1), got ${projC[2]}`);
+
+// --- Depth test proof -------------------------------------------------
+const farQuad = quadMesh(1.2, -3.0, 1.0, 0.0, 0.0);   // red, behind
+const nearQuad = quadMesh(0.6, -2.0, 0.0, 1.0, 0.0);  // green, in front
+assertTrue(farQuad.indexCount === 6, `quad index count (got ${farQuad.indexCount})`);
+
+wgpuResetDrawCallCount();
+const imgA = newSurface(128, 128);
+farQuad.renderTo(imgA, proj, true, 0.1, 0.1, 0.1, 1.0);
+nearQuad.renderTo(imgA, proj, false, 0.0, 0.0, 0.0, 1.0);
+const pxA = imgA.readRgba();
+assertPixel(pxA, 128, 64, 64, 0, 255, 0, "far-then-near: center is the near quad");
+assertPixel(pxA, 128, 100, 64, 255, 0, 0, "far-then-near: off-center is the far quad");
+const [cr, cg, cb, _ca] = pxAt(pxA, 128, 2, 2);
+assertTrue(Math.abs(cr - 26) <= 3 && Math.abs(cg - 26) <= 3 && Math.abs(cb - 26) <= 3, `corner is the clear color (got ${cr},${cg},${cb})`);
+
+const imgB = newSurface(128, 128);
+nearQuad.renderTo(imgB, proj, true, 0.1, 0.1, 0.1, 1.0);
+farQuad.renderTo(imgB, proj, false, 0.0, 0.0, 0.0, 1.0);
+const pxB = imgB.readRgba();
+assertPixel(pxB, 128, 64, 64, 0, 255, 0, "near-then-far: center STILL the near quad (depth test)");
+assertPixel(pxB, 128, 100, 64, 255, 0, 0, "near-then-far: off-center is the far quad");
+assertTrue(wgpuDrawCallCount() >= 4, `mesh renders counted as draw calls (got ${wgpuDrawCallCount()})`);
+
+// --- Cube -------------------------------------------------------------
+// Face colors (+X, -X, +Y, -Y, +Z, -Z): red, cyan, green, magenta, blue, yellow.
+const cube = newCubeMesh3D(1.0, [
+  1.0, 0.0, 0.0,
+  0.0, 1.0, 1.0,
+  0.0, 1.0, 0.0,
+  1.0, 0.0, 1.0,
+  0.0, 0.0, 1.0,
+  1.0, 1.0, 0.0,
+]);
+assertTrue(cube.indexCount === 36, `cube index count (got ${cube.indexCount})`);
+
+const imgC = newSurface(128, 128);
+cube.renderTo(imgC, mat4Multiply(proj, view), true, 0.1, 0.1, 0.1, 1.0);
+const pxC = imgC.readRgba();
+assertPixel(pxC, 128, 64, 64, 0, 0, 255, "cube front (+Z, blue) faces the camera");
+
+const imgD = newSurface(128, 128);
+const mvpD = mat4Multiply(proj, mat4Multiply(view, mat4RotateY(Math.PI)));
+cube.renderTo(imgD, mvpD, true, 0.1, 0.1, 0.1, 1.0);
+const pxD = imgD.readRgba();
+assertPixel(pxD, 128, 64, 64, 255, 255, 0, "cube rotated PI: -Z (yellow) faces the camera");
+
+const imgE = newSurface(128, 128);
+const mvpE = mat4Multiply(proj, mat4Multiply(view, mat4RotateY(Math.PI / 2.0)));
+cube.renderTo(imgE, mvpE, true, 0.1, 0.1, 0.1, 1.0);
+const pxE = imgE.readRgba();
+assertPixel(pxE, 128, 64, 64, 0, 255, 255, "cube rotated PI/2: -X (cyan) faces the camera");
+
+cube.dispose();
+farQuad.dispose();
+nearQuad.dispose();
+imgA.dispose();
+imgB.dispose();
+imgC.dispose();
+imgD.dispose();
+imgE.dispose();
+wgpuShutdown();
+console.log(`ALL OK (${passed} assertions)`);

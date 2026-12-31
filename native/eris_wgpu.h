@@ -204,6 +204,31 @@ void eris_wgpu_compute_destroy(int32_t id);
  * failure (validation detail in eris_wgpu_last_error). */
 int32_t eris_wgpu_compute_dispatch(int32_t compute_id, int32_t buf0, int32_t buf1, int32_t workgroups_x);
 
+/* ---- 3D Mesh API (Roadmap #33, slice 1) ----
+ * Indexed triangle meshes with interleaved vertices (position xyz +
+ * color rgb, 6 x f32 per vertex), rendered into an existing image with
+ * a Depth32Float depth buffer (Less compare): nearer fragments win
+ * regardless of draw order. Built through a staging builder mirroring
+ * the other staged APIs: begin -> vertex/index calls -> commit creates
+ * the GPU buffers. The MVP is staged by row (row-major mat4, mirroring
+ * eris_wgpu_colorm_set_row) and transposed by the bridge into the WGSL
+ * column-major uniform layout. Handles >= 1, negative on failure
+ * (validation detail in eris_wgpu_last_error). */
+void eris_wgpu_mesh3d_begin(void);
+void eris_wgpu_mesh3d_vertex(double x, double y, double z, double r, double g, double b);
+void eris_wgpu_mesh3d_index(int32_t index);
+int32_t eris_wgpu_mesh3d_commit(void);
+void eris_wgpu_mesh3d_destroy(int32_t id);
+int32_t eris_wgpu_mesh3d_index_count(int32_t id);
+void eris_wgpu_mesh3d_set_mvp_row(int32_t row, double c0, double c1, double c2, double c3);
+/* Render the mesh into the target image. clear != 0 clears the color to
+ * (r, g, b, a) at pass start. The depth buffer is cached per target
+ * image and persists across render calls, so multi-mesh scenes compose
+ * by depth; it is (re)cleared when clear != 0, on first use, and after
+ * eris_wgpu_image_clear. Returns 0 on success, negative on failure. */
+int32_t eris_wgpu_mesh3d_render(int32_t mesh_id, int32_t target_id, int32_t clear,
+                                 double r, double g, double b, double a);
+
 /* OS window + WGPUSurface swapchain & input event pump.
  * Event types: 1=keyDown, 2=keyUp, 3=mouseMove, 4=mouseDown, 5=mouseUp, 6=wheel, 7=resize, 8=char. */
 int32_t eris_wgpu_window_open(const char *title, int32_t width, int32_t height, int32_t resizable);
