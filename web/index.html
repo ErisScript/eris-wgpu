@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>eris-wgpu v0.4.0 — WebGPU / WebAssembly Demo</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: #09090b;
+      color: #f4f4f5;
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+      padding: 24px;
+      gap: 12px;
+    }
+    header {
+      width: min(800px, 100%);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    h1 { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: -0.01em; }
+    .badge {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #18181b;
+      border: 1px solid #27272a;
+      color: #a1a1aa;
+    }
+    canvas {
+      max-width: 100%;
+      height: auto;
+      border-radius: 10px;
+      border: 1px solid #27272a;
+      background: #000;
+      cursor: crosshair;
+      display: block;
+    }
+    footer {
+      font-size: 12px;
+      color: #71717a;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>eris-wgpu v0.4.0 — WebGPU / WebAssembly</h1>
+    <span id="status" class="badge">Loading demo.wasm...</span>
+  </header>
+  <canvas id="screen" width="800" height="480"></canvas>
+  <footer id="info">Move mouse to aim reticle · Click to increment · Hold Space to boost</footer>
+  <script type="module">
+    import { loadErisWgpuApp } from "./eris_wgpu_web.js";
+    const status = document.getElementById("status");
+    const info = document.getElementById("info");
+    const canvas = document.getElementById("screen");
+    try {
+      const app = await loadErisWgpuApp("./demo.wasm", { canvas });
+      let frames = 0;
+      let acc = 0;
+      status.textContent = `${app.runtime.adapterName}`;
+      app.step(16.666);
+      app.startLoop((dt, draws) => {
+        frames++;
+        acc += dt;
+        if (acc >= 500) {
+          const fps = Math.round((frames * 1000) / acc);
+          info.textContent = `Backend: ${app.runtime.backend} · ${fps} FPS · ${draws} draw calls · Clicks: ${app.exports.web_click_count?.() ?? 0}`;
+          frames = 0;
+          acc = 0;
+        }
+      });
+    } catch (err) {
+      status.textContent = "Error";
+      info.textContent = String(err);
+      console.error(err);
+    }
+  </script>
+</body>
+</html>

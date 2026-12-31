@@ -238,6 +238,27 @@ On Windows PowerShell:
 
 </details>
 
+## Web Support (WebAssembly + WebGPU / Canvas2D Fallback)
+
+`eris-wgpu` v0.4.0 runs directly in web browsers with zero code changes in callers. [`web/eris_wgpu_web.js`](web/eris_wgpu_web.js) implements all 51 `eris_wgpu_*` C FFI symbols in JavaScript using **browser WebGPU (`navigator.gpu`)** with the exact same WGSL shaders and 13 blend modes as native, and automatically falls back to a **Canvas2D / RGBA software rasterizer** when WebGPU is unavailable (older browsers or Node.js).
+
+```bash
+# Build examples/web_demo.ers -> web/demo.wasm
+bash scripts/build-web.sh
+
+# Run automated Node.js verification test
+node web/test_web.mjs
+
+# Serve web/ locally and open in a browser
+python3 -m http.server 8080 --directory web
+```
+
+```js
+import { loadErisWgpuApp } from "./eris_wgpu_web.js";
+const app = await loadErisWgpuApp("./demo.wasm", { canvas: document.querySelector("canvas") });
+app.startLoop();
+```
+
 ## Used By / 利用プロジェクト
 
 - [ErisScript/wgpui-kit](https://github.com/ErisScript/wgpui-kit) — Hybrid immediate/retained GPU UI toolkit (JSX & fluent API)

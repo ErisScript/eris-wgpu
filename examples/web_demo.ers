@@ -1,0 +1,195 @@
+// examples/web_demo.ers — Interactive Web (WebGPU / Canvas2D) demo for eris-wgpu v0.4.0.
+// Exercises WGSL shader backdrop, sprites, 5x4 ColorM, triangle mesh, SDF vector primitives,
+// 5x7 bitmap text, and mouse/keyboard events in a non-blocking requestAnimationFrame loop.
+
+import {
+  ERIS_WGPU_VERSION,
+  WGPU_BLEND_SOURCE_OVER,
+  WGPU_BLEND_LIGHTER,
+  WGPU_FILTER_LINEAR,
+  WGPU_ADDRESS_CLAMP_TO_EDGE,
+  WGPU_EVENT_KEY_DOWN,
+  WGPU_EVENT_KEY_UP,
+  WGPU_EVENT_MOUSE_MOVE,
+  WGPU_EVENT_MOUSE_DOWN,
+  wgpuInit,
+  wgpuAdapterInfo,
+  wgpuColorMReset,
+  wgpuColorMSetRow,
+  wgpuTriBegin,
+  wgpuTriVertex,
+  wgpuTriIndex,
+  wgpuTriDraw,
+  wgpuWindowOpen,
+  wgpuWindowPoll,
+  wgpuWindowEventCount,
+  wgpuWindowEventType,
+  wgpuWindowEventA,
+  wgpuWindowEventB,
+  wgpuWindowPresent,
+  wgpuFlush,
+  wgpuDrawCallCount,
+  wgpuResetDrawCallCount,
+  wgpuTextureCreate,
+  wgpuTextureSetPixel,
+  wgpuTextureUpload,
+  wgpuDrawTexturedQuadColorM,
+  wgpuShaderCreate,
+  wgpuShaderSetVec4,
+  wgpuDrawRectShader,
+  wgpuDrawRect,
+  wgpuDrawCircle,
+  wgpuDrawLine,
+  wgpuDrawText,
+  wgpuTextureReadRgba,
+  wgpuIsWeb,
+} from "../src/lib.ers";
+
+const W: int = 800;
+const H: int = 480;
+
+let gMainTex: int = -1;
+let gSpriteTex: int = -1;
+let gShader: int = -1;
+let gTime: float64 = 0.0;
+let gFrames: int = 0;
+let gMouseX: float64 = 400.0;
+let gMouseY: float64 = 240.0;
+let gClicks: int = 0;
+let gSpeed: float64 = 1.0;
+let gAdapter: string = "";
+
+function makeSprite(): int {
+  const id = wgpuTextureCreate(32, 32);
+  for (let y = 0; y < 32; y++) {
+    for (let x = 0; x < 32; x++) {
+      const dx = (x * 1.0) - 15.5;
+      const dy = (y * 1.0) - 15.5;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d < 14.0) {
+        const edge = d < 12.0 ? 255 : 180;
+        const r = (x * 8) > 255 ? 255 : (x * 8);
+        const g = (y * 8) > 255 ? 255 : (y * 8);
+        wgpuTextureSetPixel(id, x, y, r, 220, 255 - g / 2, edge);
+      } else {
+        wgpuTextureSetPixel(id, x, y, 0, 0, 0, 0);
+      }
+    }
+  }
+  wgpuTextureUpload(id);
+  return id;
+}
+
+export function web_init(): int {
+  wgpuInit();
+  gAdapter = wgpuAdapterInfo();
+  wgpuWindowOpen("eris-wgpu v0.4.0 Web Demo", W, H, true);
+  gMainTex = wgpuTextureCreate(W, H);
+  gSpriteTex = makeSprite();
+  const wgsl =
+    "fn eris_fragment(pos: vec2<f32>, uv: vec2<f32>, color: vec4<f32>) -> vec4<f32> {\n" +
+    "  let t = su.u[0].x;\n" +
+    "  var c = mix(vec3<f32>(0.03, 0.05, 0.11), vec3<f32>(0.08, 0.04, 0.16), uv.y);\n" +
+    "  let d1 = distance(uv, vec2<f32>(0.5 + sin(t * 0.6) * 0.25, 0.45 + cos(t * 0.5) * 0.2));\n" +
+    "  c = c + vec3<f32>(0.88, 0.11, 0.28) * exp(-d1 * d1 * 10.0) * 0.45;\n" +
+    "  let d2 = distance(uv, vec2<f32>(0.5 + cos(t * 0.4) * 0.28, 0.55));\n" +
+    "  c = c + vec3<f32>(0.15, 0.55, 0.95) * exp(-d2 * d2 * 9.0) * 0.35;\n" +
+    "  return vec4<f32>(c, 1.0);\n" +
+    "}\n";
+  gShader = wgpuShaderCreate(wgsl);
+  return 0;
+}
+
+export function web_frame(dtMs: float64): int {
+  if (gMainTex <= 0) {
+    web_init();
+  }
+  wgpuWindowPoll();
+  const evCount = wgpuWindowEventCount();
+  for (let i = 0; i < evCount; i++) {
+    const et = wgpuWindowEventType(i);
+    const ea = wgpuWindowEventA(i);
+    const eb = wgpuWindowEventB(i);
+    if (et === WGPU_EVENT_MOUSE_MOVE) {
+      gMouseX = ea * 1.0;
+      gMouseY = eb * 1.0;
+    } else if (et === WGPU_EVENT_MOUSE_DOWN) {
+      gClicks = gClicks + 1;
+    } else if (et === WGPU_EVENT_KEY_DOWN && ea === 32) {
+      gSpeed = 2.5;
+    } else if (et === WGPU_EVENT_KEY_UP && ea === 32) {
+      gSpeed = 1.0;
+    }
+  }
+
+  gTime = gTime + (dtMs * 0.001) * gSpeed;
+  gFrames = gFrames + 1;
+  wgpuResetDrawCallCount();
+
+  // 1. Custom WGSL shader backdrop
+  wgpuShaderSetVec4(gShader, 0, gTime, W * 1.0, H * 1.0, 0.0);
+  wgpuDrawRectShader(gMainTex, gShader, W * 1.0, H * 1.0, 0, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, WGPU_BLEND_SOURCE_OVER, WGPU_FILTER_LINEAR);
+
+  // 2. Vertex-colored rotating triangle mesh
+  const cx = 400.0;
+  const cy = 240.0;
+  wgpuTriBegin();
+  for (let i = 0; i < 3; i++) {
+    const ang = gTime * 0.9 + (i * 1.0) * 2.0943951;
+    const vx = cx + Math.cos(ang) * 125.0;
+    const vy = cy + Math.sin(ang) * 125.0;
+    const r = i === 0 ? 0.96 : (i === 1 ? 0.22 : 0.35);
+    const g = i === 0 ? 0.25 : (i === 1 ? 0.74 : 0.85);
+    const b = i === 0 ? 0.37 : (i === 1 ? 0.97 : 0.45);
+    wgpuTriVertex(vx, vy, 0.0, 0.0, r, g, b, 0.85);
+  }
+  wgpuTriIndex(0);
+  wgpuTriIndex(1);
+  wgpuTriIndex(2);
+  wgpuTriDraw(gMainTex, 0, WGPU_BLEND_LIGHTER, WGPU_FILTER_LINEAR, WGPU_ADDRESS_CLAMP_TO_EDGE, false);
+
+  // 3. Orbiting sprites with 5x4 ColorM tinting
+  for (let i = 0; i < 6; i++) {
+    const ang = gTime * 1.2 + (i * 1.0) * 1.04719755;
+    const sx = cx + Math.cos(ang) * 170.0 - 20.0;
+    const sy = cy + Math.sin(ang) * 115.0 - 20.0;
+    wgpuColorMReset();
+    wgpuColorMSetRow(0, 0.6 + 0.4 * Math.cos(ang), 0.0, 0.0, 0.0, 0.0);
+    wgpuColorMSetRow(1, 0.0, 0.6 + 0.4 * Math.sin(ang), 0.0, 0.0, 0.0);
+    wgpuColorMSetRow(2, 0.0, 0.0, 1.0, 0.0, 0.0);
+    wgpuColorMSetRow(3, 0.0, 0.0, 0.0, 0.95, 0.0);
+    wgpuDrawTexturedQuadColorM(gMainTex, gSpriteTex, 0.0, 0.0, 32.0, 32.0, 1.25, 0.0, sx, 0.0, 1.25, sy, WGPU_BLEND_SOURCE_OVER, WGPU_FILTER_LINEAR);
+  }
+
+  // 4. SDF vector shapes & pointer reticle
+  wgpuDrawLine(gMainTex, cx, cy, gMouseX, gMouseY, 2.5, 0.98, 0.31, 0.43, 0.85);
+  wgpuDrawCircle(gMainTex, gMouseX, gMouseY, 18.0, 1.0, 1.0, 1.0, 0.9, 2.5);
+  wgpuDrawCircle(gMainTex, gMouseX, gMouseY, 6.0, 0.96, 0.25, 0.37, 1.0, 0.0);
+
+  // 5. Telemetry card & 5x7 text
+  wgpuDrawRect(gMainTex, 20.0, 20.0, 410.0, 88.0, 0.05, 0.07, 0.13, 0.82, 10.0, 1.2, 0.96, 0.25, 0.37, 0.7);
+  wgpuDrawText(gMainTex, 36.0, 34.0, `eris-wgpu v${ERIS_WGPU_VERSION} (Web)`, 2.0, 1.0, 1.0, 1.0, 1.0);
+  wgpuDrawText(gMainTex, 36.0, 58.0, `Adapter: ${gAdapter}`, 1.4, 0.75, 0.84, 0.98, 1.0);
+  const modeTag = wgpuIsWeb() ? "web=true" : "web=false";
+  wgpuDrawText(gMainTex, 36.0, 78.0, `Frame: ${gFrames}  Clicks: ${gClicks}  ${modeTag}  [SPACE]=Boost`, 1.3, 0.98, 0.56, 0.68, 1.0);
+
+  wgpuFlush();
+  const draws = wgpuDrawCallCount();
+  wgpuWindowPresent(gMainTex);
+  return draws;
+}
+
+export function web_pixel_checksum(): int {
+  const px = wgpuTextureReadRgba(gMainTex);
+  let sum = 0;
+  for (let i = 0; i < px.length; i += 64) {
+    sum = sum + (px[i] + 0);
+  }
+  return sum;
+}
+
+export function web_click_count(): int {
+  return gClicks;
+}
+
+function main(): void {}

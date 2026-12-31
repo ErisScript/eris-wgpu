@@ -13,3 +13,4 @@ eris.lock
 !prebuilt/**
 !prebuilt/**/*.a
 !prebuilt/**/*.lib
+web/*.wasm
