@@ -229,6 +229,32 @@ void eris_wgpu_mesh3d_set_mvp_row(int32_t row, double c0, double c1, double c2, 
 int32_t eris_wgpu_mesh3d_render(int32_t mesh_id, int32_t target_id, int32_t clear,
                                  double r, double g, double b, double a);
 
+/* ---- 3D Mesh API, slice 2: textured + lit meshes (Roadmap #33) ----
+ * Extended vertex format: position xyz + color rgb + uv + normal xyz
+ * (11 x f32 per vertex), staged through the lit builder below; indices
+ * still go through eris_wgpu_mesh3d_index (the index staging is shared
+ * and reset by both begin calls). A lit mesh samples an optional
+ * texture (any existing image handle; none = a 1x1 white fallback)
+ * modulated by the vertex color and a staged directional light:
+ *   out.rgb = texel.rgb * vcolor * (ambient + diffuse * max(dot(N, L), 0))
+ * L is the direction TO the light, in model space (normals pass
+ * through untransformed in this slice, so the rotation part of the
+ * MVP is not accounted for). Light state is staged globally, like the
+ * MVP, and applies to subsequent lit renders; defaults are dir
+ * (0,0,1), diffuse 1, ambient 0. Lit vertices must carry non-zero
+ * normals. filter_mode: 0 = Nearest, 1 = Linear (default). */
+void eris_wgpu_mesh3d_begin_lit(void);
+void eris_wgpu_mesh3d_vertex_lit(double x, double y, double z,
+                                 double r, double g, double b,
+                                 double u, double v,
+                                 double nx, double ny, double nz);
+int32_t eris_wgpu_mesh3d_commit_lit(void);
+void eris_wgpu_mesh3d_set_texture(int32_t mesh_id, int32_t image_id);
+int32_t eris_wgpu_mesh3d_texture(int32_t mesh_id);
+void eris_wgpu_mesh3d_set_filter(int32_t mesh_id, int32_t filter_mode);
+void eris_wgpu_mesh3d_set_light(double dx, double dy, double dz,
+                                double diffuse, double ambient);
+
 /* OS window + WGPUSurface swapchain & input event pump.
  * Event types: 1=keyDown, 2=keyUp, 3=mouseMove, 4=mouseDown, 5=mouseUp, 6=wheel, 7=resize, 8=char. */
 int32_t eris_wgpu_window_open(const char *title, int32_t width, int32_t height, int32_t resizable);

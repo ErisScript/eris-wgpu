@@ -1,0 +1,123 @@
+// Demo for the eris-wgpu 3D Mesh API slice 2 (Roadmap #33):
+// textured + lit meshes. Renders a checker-textured lit cube at four
+// Y rotations (ambient-only light; a diagonal sample pair must hit
+// the checker's red and white texels on every facing face), then sweeps
+// the directional light across a white-textured cube and checks the
+// center brightness follows ambient + diffuse * max(dot(N, L), 0).
+// Prints MESH3D TEXTURED DEMO OK when every check matches.
+
+import {
+  wgpuInit,
+  wgpuShutdown,
+  wgpuAdapterInfo,
+  wgpuMesh3dSetLight,
+  newSurface,
+  Surface,
+  newCubeMesh3DLit,
+  mat4Multiply,
+  mat4Translate,
+  mat4RotateY,
+  mat4Perspective,
+} from "../src/lib.ers";
+
+function pxAt(px: uint8[], w: int, x: int, y: int): [int, int, int] {
+  const idx = (y * w + x) * 4;
+  return [px[idx] + 0, px[idx + 1] + 0, px[idx + 2] + 0];
+}
+
+function checkerTexture(): Surface {
+  const tex = newSurface(4, 4);
+  for (let y = 0; y < 4; y++) {
+    for (let x = 0; x < 4; x++) {
+      if (y < 2 && x < 2) {
+        tex.setPixel(x, y, 255, 0, 0, 255);
+      } else if (y < 2) {
+        tex.setPixel(x, y, 0, 255, 0, 255);
+      } else if (x < 2) {
+        tex.setPixel(x, y, 0, 0, 255, 255);
+      } else {
+        tex.setPixel(x, y, 255, 255, 255, 255);
+      }
+    }
+  }
+  tex.upload();
+  return tex;
+}
+
+wgpuInit();
+console.log(`adapter: ${wgpuAdapterInfo()}`);
+
+const whiteFaces: float64[] = [
+  1.0, 1.0, 1.0,
+  1.0, 1.0, 1.0,
+  1.0, 1.0, 1.0,
+  1.0, 1.0, 1.0,
+  1.0, 1.0, 1.0,
+  1.0, 1.0, 1.0,
+];
+const cube = newCubeMesh3DLit(1.0, whiteFaces);
+const checker = checkerTexture();
+cube.setTexture(checker);
+
+const proj = mat4Perspective(Math.PI / 3.0, 1.0, 0.1, 100.0);
+const view = mat4Translate(0.0, 0.0, -4.0);
+const img = newSurface(256, 256);
+
+let failures: int = 0;
+
+// Ambient-only light: shade is 1 whatever the facing direction. The
+// uv convention follows the corner order, so the diagonal sample pair
+// hits the red and white checker texels in one order or the other
+// depending on the face; both together prove the texture is bound.
+wgpuMesh3dSetLight(0.0, 0.0, 1.0, 0.0, 1.0);
+const angles: float64[] = [0.0, Math.PI / 2.0, Math.PI, 3.0 * Math.PI / 2.0];
+const names: string[] = ["+Z", "-X", "-Z", "+X"];
+for (let i = 0; i < 4; i++) {
+  const mvp = mat4Multiply(proj, mat4Multiply(view, mat4RotateY(angles[i])));
+  cube.renderTo(img, mvp, true, 0.05, 0.05, 0.05, 1.0);
+  const px = img.readRgba();
+  const [r1, g1, b1] = pxAt(px, 256, 88, 88);
+  const [r2, g2, b2] = pxAt(px, 256, 168, 168);
+  const isRed1 = r1 === 255 && g1 === 0 && b1 === 0;
+  const isWhite1 = r1 === 255 && g1 === 255 && b1 === 255;
+  const isRed2 = r2 === 255 && g2 === 0 && b2 === 0;
+  const isWhite2 = r2 === 255 && g2 === 255 && b2 === 255;
+  const ok = (isRed1 && isWhite2) || (isWhite1 && isRed2);
+  if (!ok) { failures = failures + 1; }
+  console.log(`angle ${i} (${names[i]} face): samples=(${r1},${g1},${b1}) / (${r2},${g2},${b2}) expected red+white texels -> ${ok ? "OK" : "MISMATCH"}`);
+}
+
+// Light sweep on a white texture: center brightness follows the dot.
+const whiteTex = newSurface(2, 2);
+whiteTex.setPixel(0, 0, 255, 255, 255, 255);
+whiteTex.setPixel(1, 0, 255, 255, 255, 255);
+whiteTex.setPixel(0, 1, 255, 255, 255, 255);
+whiteTex.setPixel(1, 1, 255, 255, 255, 255);
+whiteTex.upload();
+cube.setTexture(whiteTex);
+const sweep: float64[] = [
+  0.0, 0.0, 1.0,
+  0.0, 0.7071067811865476, 0.7071067811865476,
+  1.0, 0.0, 0.0,
+];
+const sweepExpect: int[] = [255, 180, 0];
+const sweepTol: int[] = [0, 4, 0];
+for (let i = 0; i < 3; i++) {
+  wgpuMesh3dSetLight(sweep[i * 3], sweep[i * 3 + 1], sweep[i * 3 + 2], 1.0, 0.0);
+  cube.renderTo(img, mat4Multiply(proj, view), true, 0.0, 0.0, 0.0, 1.0);
+  const px = img.readRgba();
+  const [r, _g, _b] = pxAt(px, 256, 128, 128);
+  const ok = Math.abs(r - sweepExpect[i]) <= sweepTol[i];
+  if (!ok) { failures = failures + 1; }
+  console.log(`light sweep ${i}: center red=${r} expected ${sweepExpect[i]} +/- ${sweepTol[i]} -> ${ok ? "OK" : "MISMATCH"}`);
+}
+
+cube.dispose();
+checker.dispose();
+whiteTex.dispose();
+img.dispose();
+wgpuShutdown();
+if (failures > 0) {
+  throw new Error(`mesh3d textured demo: ${failures} check(s) mismatched`);
+}
+console.log("MESH3D TEXTURED DEMO OK");
