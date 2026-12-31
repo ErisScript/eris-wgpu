@@ -2,7 +2,7 @@
 
 Reusable **`wgpu-native` (WebGPU)** 2D GPU rendering library for [ErisScript](https://github.com/ErisScript/erisscript).
 
-`eris-wgpu` は [ErisScript](https://github.com/ErisScript/erisscript) 向けの汎用 **`wgpu-native` (WebGPU)** 2D 描画ライブラリです。[Eriten](https://github.com/ErisScript/eriten) などのゲームエンジンや GUI アプリの描画バックエンドとして独立管理・再利用できます。
+`eris-wgpu` は [ErisScript](https://github.com/ErisScript/erisscript) 向けの汎用 **`wgpu-native` (WebGPU)** 2D 描画ライブラリです。[wgpui-kit](https://github.com/ErisScript/wgpui-kit) や [Eriten](https://github.com/ErisScript/eriten) などの UI ツールキット・ゲームエンジンの描画バックエンドとして独立管理・再利用できます。
 
 ## Features / 主な機能
 
@@ -34,6 +34,183 @@ On Windows PowerShell:
 & "$env:USERPROFILE\.eris\store\registry\eris-wgpu-0.3.0\scripts\fetch-prebuilt.ps1"
 ```
 
+## Minimal Examples / 最小サンプル
+
+### 1. Headless `Surface` Drawing & RGBA Readback
+
+```ts
+import { newSurface, wgpuAdapterInfo, wgpuFlush, wgpuDrawCallCount, wgpuShutdown } from "eris-wgpu";
+
+const surf = newSurface(320, 240);
+surf.clear(0.06, 0.09, 0.16, 1.0);
+surf.drawRect(24.0, 24.0, 272.0, 192.0, 0.11, 0.15, 0.22, 1.0, 12.0, 1.0, 0.25, 0.30, 0.38, 1.0);
+surf.drawCircle(160.0, 120.0, 44.0, 0.88, 0.11, 0.28, 1.0, 0.0);
+surf.drawLine(40.0, 200.0, 280.0, 40.0, 2.5, 0.29, 0.87, 0.50, 1.0);
+surf.drawText(42.0, 42.0, "Hello eris-wgpu!", 1.4, 0.98, 0.98, 0.99, 1.0);
+wgpuFlush();
+
+const pixels: uint8[] = surf.readRgba();
+console.log(`adapter=${wgpuAdapterInfo()} draws=${wgpuDrawCallCount()} bytes=${pixels.length}`);
+surf.dispose();
+wgpuShutdown();
+```
+
+### 2. Custom WGSL Fragment Shader
+
+```ts
+import { newSurface, newWgpuShader, WGPU_BLEND_SOURCE_OVER, WGPU_FILTER_LINEAR, wgpuShutdown } from "eris-wgpu";
+
+const surf = newSurface(256, 256);
+const shader = newWgpuShader("return vec4<f32>(uv.x, uv.y, u.p0.x, 1.0);");
+shader.setVec4(0, 0.75, 0.0, 0.0, 1.0);
+surf.drawRectShader(shader, 256.0, 256.0, 0, 0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, WGPU_BLEND_SOURCE_OVER, WGPU_FILTER_LINEAR);
+shader.dispose();
+surf.dispose();
+wgpuShutdown();
+```
+
+### 3. Windowed Event Loop
+
+```ts
+import {
+  newSurface, wgpuWindowOpen, wgpuWindowIsOpen, wgpuWindowPoll,
+  wgpuWindowEventCount, wgpuWindowEventType, wgpuWindowEventA, wgpuWindowEventB,
+  wgpuWindowPresent, wgpuWindowClose, wgpuShutdown, WGPU_EVENT_MOUSE_DOWN,
+} from "eris-wgpu";
+
+if (wgpuWindowOpen("eris-wgpu Demo", 800, 600, true)) {
+  const surf = newSurface(800, 600);
+  while (wgpuWindowIsOpen() && wgpuWindowPoll()) {
+    const n = wgpuWindowEventCount();
+    for (let i = 0; i < n; i++) {
+      if (wgpuWindowEventType(i) === WGPU_EVENT_MOUSE_DOWN) {
+        console.log(`click ${wgpuWindowEventA(i)}, ${wgpuWindowEventB(i)}`);
+      }
+    }
+    surf.clear(0.05, 0.05, 0.06, 1.0);
+    surf.drawCircle(400.0, 300.0, 80.0, 0.94, 0.25, 0.37, 1.0, 0.0);
+    wgpuWindowPresent(surf.id);
+  }
+  surf.dispose();
+  wgpuWindowClose();
+}
+wgpuShutdown();
+```
+
+## Complete API Reference / 全エクスポート API 一覧
+
+### Constants / 定数
+
+| Symbol | Value | Description |
+| --- | --- | --- |
+| `ERIS_WGPU_VERSION` | `"0.3.0"` | ライブラリバージョン文字列 |
+| `WGPU_BLEND_SOURCE_OVER` | `0` | 通常のアルファ合成 |
+| `WGPU_BLEND_COPY` | `1` | コピー（上書き） |
+| `WGPU_BLEND_LIGHTER` | `2` | 加算合成 |
+| `WGPU_BLEND_CLEAR` | `3` | クリア |
+| `WGPU_BLEND_DESTINATION_OVER` | `4` | 背面合成 |
+| `WGPU_BLEND_SOURCE_IN` | `5` | Source In |
+| `WGPU_BLEND_DESTINATION_IN` | `6` | Destination In |
+| `WGPU_BLEND_SOURCE_OUT` | `7` | Source Out |
+| `WGPU_BLEND_DESTINATION_OUT` | `8` | Destination Out |
+| `WGPU_BLEND_SOURCE_ATOP` | `9` | Source Atop |
+| `WGPU_BLEND_DESTINATION_ATOP` | `10` | Destination Atop |
+| `WGPU_BLEND_XOR` | `11` | XOR |
+| `WGPU_BLEND_MULTIPLY` | `12` | 乗算合成 |
+| `WGPU_FILTER_NEAREST` | `0` | 最近傍補間（ドット絵向け） |
+| `WGPU_FILTER_LINEAR` | `1` | バイリニア補間 |
+| `WGPU_ADDRESS_CLAMP_TO_ZERO` | `0` | 範囲外を透明にクランプ |
+| `WGPU_ADDRESS_REPEAT` | `1` | 繰り返し |
+| `WGPU_ADDRESS_CLAMP_TO_EDGE` | `2` | 端ピクセルでクランプ |
+| `WGPU_EVENT_KEY_DOWN` | `1` | キー押下イベント (`a` = keyCode) |
+| `WGPU_EVENT_KEY_UP` | `2` | キー解放イベント (`a` = keyCode) |
+| `WGPU_EVENT_MOUSE_MOVE` | `3` | マウス移動 (`a` = x, `b` = y) |
+| `WGPU_EVENT_MOUSE_DOWN` | `4` | マウス押下 (`a` = x, `b` = y) |
+| `WGPU_EVENT_MOUSE_UP` | `5` | マウス解放 (`a` = x, `b` = y) |
+| `WGPU_EVENT_WHEEL` | `6` | ホイール (`a` = dx, `b` = dy) |
+| `WGPU_EVENT_RESIZE` | `7` | リサイズ (`a` = width, `b` = height) |
+| `WGPU_EVENT_CHAR` | `8` | 文字入力 (`a` = Unicode code point) |
+
+### Lifecycle & Diagnostics / ライフサイクル・診断
+
+| Function | Description |
+| --- | --- |
+| `wgpuInit(): void` | WebGPU アダプタ・デバイス・キュー・パイプラインを初期化（多重呼び出し安全） |
+| `wgpuShutdown(): void` | 全 GPU リソースを解放して終了 |
+| `wgpuIsInitialized(): bool` | 初期化済みかどうかを返す |
+| `wgpuPrintAdapter(): void` | 使用中の GPU アダプタ情報を標準出力に表示 |
+| `wgpuAdapterInfo(): string` | GPU アダプタ名・バックエンド情報を文字列で返す |
+| `wgpuFlush(): void` | 蓄積されたバッチ描画コマンドを GPU へフラッシュ |
+| `wgpuDrawCallCount(): int` | 累計ドローコール数を返す |
+| `wgpuResetDrawCallCount(): void` | ドローコールカウンタをリセット |
+| `wgpuLastError(): string` | 直近の WGSL シェーダ検証・GPU エラーメッセージを返す |
+
+### High-Level `Surface` / テクスチャ・描画サーフェス
+
+| Symbol | Description |
+| --- | --- |
+| `newSurface(width: int, height: int): Surface` | GPU テクスチャ兼レンダーターゲットを作成 |
+| `Surface.width(): int` / `height(): int` | 幅 / 高さを取得 |
+| `Surface.clear(r, g, b, a): void` | 指定 RGBA (0.0–1.0) で全面クリア |
+| `Surface.setPixel(x, y, r, g, b, a): void` | CPU ステージングバッファの 1 ピクセルを設定 (0–255) |
+| `Surface.upload(): void` | `setPixel` の変更を GPU テクスチャへ転送 |
+| `Surface.drawSurface(src, sx, sy, sw, sh, m00, m01, m02, m10, m11, m12, cr, cg, cb, ca, blend, filter): void` | アフィン変換＋乗算色付きで別 `Surface` を描画 |
+| `Surface.drawRectShader(shader, w, h, src0Id, src1Id, m00..m12, blend, filter): void` | カスタム WGSL シェーダで矩形描画 |
+| `Surface.drawRect(x, y, w, h, r, g, b, a, radius, borderW, br, bg, bb, ba): void` | 角丸・枠線付き SDF 矩形を描画 |
+| `Surface.drawCircle(cx, cy, radius, r, g, b, a, strokeW): void` | 塗りつぶしまたはリング SDF 円を描画（`strokeW=0` で塗り） |
+| `Surface.drawLine(x0, y0, x1, y1, width, r, g, b, a): void` | アンチエイリアス付きカプセル線分を描画 |
+| `Surface.drawText(x, y, text, scale, r, g, b, a): void` | 5×7 ビットマップテキストを描画 |
+| `Surface.readRgba(): uint8[]` | GPU テクスチャを RGBA8 バイト配列として読み戻し |
+| `Surface.dispose(): void` | GPU テクスチャを破棄 |
+
+### High-Level `WgpuShader` / カスタム WGSL シェーダ
+
+| Symbol | Description |
+| --- | --- |
+| `newWgpuShader(wgslBody: string): WgpuShader` | WGSL フラグメント本体からシェーダをコンパイル |
+| `WgpuShader.setVec4(slot: int, x, y, z, w): void` | uniform スロット `0..7` に `vec4<f32>` を設定 |
+| `WgpuShader.dispose(): void` | シェーダリソースを破棄 |
+
+### Low-Level Texture, ColorM, Triangles, Shader & SDF API
+
+| Function | Description |
+| --- | --- |
+| `wgpuColorMReset(): void` | 現在の 5×4 カラー行列を単位行列へリセット |
+| `wgpuColorMSetRow(row, c0, c1, c2, c3, c4): void` | カラー行列の指定行 `0..3` を設定 |
+| `wgpuTextureCreate(w, h): int` / `wgpuTextureDestroy(id): void` | 生テクスチャ ID を作成 / 破棄 |
+| `wgpuTextureWidth(id): int` / `wgpuTextureHeight(id): int` | 生テクスチャの幅 / 高さを取得 |
+| `wgpuTextureClear(id, r, g, b, a): void` | 生テクスチャを指定色でクリア |
+| `wgpuTextureSetPixel(id, x, y, r, g, b, a): void` / `wgpuTextureUpload(id): void` | 1 ピクセル更新 / GPU アップロード |
+| `wgpuTextureReadRgba(id): uint8[]` | 生テクスチャを RGBA8 配列で読み戻し |
+| `wgpuDrawTexturedQuad(dst, src, sx, sy, sw, sh, m00..m12, cr, cg, cb, ca, blend, filter): void` | テクスチャ矩形バッチ描画 |
+| `wgpuDrawTexturedQuadColorM(dst, src, sx, sy, sw, sh, m00..m12, blend, filter): void` | 5×4 `ColorM` 適用テクスチャ矩形描画 |
+| `wgpuTriBegin(): void` | 三角形メッシュバッチを開始 |
+| `wgpuTriVertex(dstX, dstY, srcX, srcY, r, g, b, a): void` | 頂点（宛先座標・UV・頂点色）を追加 |
+| `wgpuTriIndex(idx: int): void` | 三角形インデックスを追加 |
+| `wgpuTriDraw(dst, src, blend, filter, address, useColorM): void` | 構築した三角形メッシュを描画 |
+| `wgpuShaderCreate(wgslBody): int` / `wgpuShaderDestroy(id): void` | 生シェーダ ID を作成 / 破棄 |
+| `wgpuShaderSetVec4(id, slot, x, y, z, w): void` | 生シェーダの uniform `vec4` を設定 |
+| `wgpuDrawRectShader(dst, shader, w, h, src0, src1, m00..m12, blend, filter): void` | 2 テクスチャスロットのカスタムシェーダ矩形描画 |
+| `wgpuDrawRectShader4(dst, shader, w, h, src0..src3, m00..m12, blend, filter): void` | 4 テクスチャスロットのカスタムシェーダ矩形描画 |
+| `wgpuDrawTrianglesShader(dst, shader, src0, src1, blend, filter): void` | 2 テクスチャスロットのカスタムシェーダ三角形描画 |
+| `wgpuDrawTrianglesShader4(dst, shader, src0..src3, blend, filter): void` | 4 テクスチャスロットのカスタムシェーダ三角形描画 |
+| `wgpuDrawRect(...)` / `wgpuDrawCircle(...)` / `wgpuDrawLine(...)` / `wgpuDrawText(...)` | 生テクスチャ ID 向け SDF プリミティブ・テキスト描画 |
+
+### Window & Swapchain / ウィンドウ・入力イベント
+
+| Function | Description |
+| --- | --- |
+| `wgpuWindowOpen(title, width, height, resizable): bool` | OS ウィンドウと `WGPUSurface` スワップチェーンを作成 |
+| `wgpuWindowClose(): void` | ウィンドウとスワップチェーンを閉じる |
+| `wgpuWindowIsOpen(): bool` | ウィンドウが開いている間 `true` |
+| `wgpuWindowSetTitle(title): void` / `wgpuWindowSetSize(w, h): void` | タイトル / サイズを変更 |
+| `wgpuWindowWidth(): int` / `wgpuWindowHeight(): int` | 現在のクライアントサイズを取得 |
+| `wgpuWindowPoll(): bool` | OS イベントをポンプ（閉じる要求時 `false`） |
+| `wgpuWindowEventCount(): int` | 今フレームのイベント数を返す |
+| `wgpuWindowEventType(idx): int` | イベント種別（`WGPU_EVENT_*`）を返す |
+| `wgpuWindowEventA(idx): int` / `wgpuWindowEventB(idx): int` | イベント引数 A / B を返す |
+| `wgpuWindowPresent(srcId: int): bool` | 指定テクスチャをスワップチェーンへ表示 |
+
 ## Test / テスト
 
 ```bash
@@ -63,7 +240,8 @@ On Windows PowerShell:
 
 ## Used By / 利用プロジェクト
 
-- [ErisScript/eriten](https://github.com/ErisScript/eriten) — Ebiten-compatible 2D game engine (pure ErisScript)
+- [ErisScript/wgpui-kit](https://github.com/ErisScript/wgpui-kit) — Hybrid immediate/retained GPU UI toolkit (JSX & fluent API)
+- [ErisScript/eriten](https://github.com/ErisScript/eriten) — Ebiten v2-compatible 2D game engine (pure ErisScript)
 
 ## License / ライセンス
 
