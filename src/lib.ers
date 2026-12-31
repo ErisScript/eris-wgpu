@@ -146,6 +146,22 @@ export function wgpuIsWeb(): bool {
   return wgpuAdapterInfo().startsWith("Web");
 }
 
+// ---- Unified main loop (desktop blocking loop / Web requestAnimationFrame) ----
+// On the Web an ErisScript module cannot block, so `runGame` / `Game.run` / `App.runWindow`
+// register a per-frame callback here and return. The JS loader drives it via `eris_web_frame`.
+let gWebFrameFns: ((dtMs: float64) => int)[] = [];
+
+export function wgpuWebSetFrame(fn: (dtMs: float64) => int): void {
+  gWebFrameFns = [];
+  gWebFrameFns.push(fn);
+}
+
+export function eris_web_frame(dtMs: float64): int {
+  if (gWebFrameFns.length === 0) { return -1; }
+  const fn = gWebFrameFns[0];
+  return fn(dtMs);
+}
+
 export function wgpuFlush(): void {
   if (!gInitialized) { return; }
   unsafe {

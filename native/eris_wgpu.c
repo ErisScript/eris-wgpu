@@ -2429,7 +2429,7 @@ int32_t eris_wgpu_last_error_u8(int32_t idx) {
 }
 
 /* ---- Window event queue & swapchain blit ---- */
-#if defined(__linux__) || defined(_WIN32)
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
 static void push_win_event(int32_t type, int32_t a, int32_t b) {
     if (g_event_count >= ERIS_WGPU_MAX_EVENTS) return;
     g_events[g_event_count].type = type;
@@ -3080,8 +3080,260 @@ int32_t eris_wgpu_window_poll(void) {
     return g_win_open;
 }
 
+#elif defined(__APPLE__)
+/* macOS: Cocoa window + CAMetalLayer, driven through the Objective-C runtime (pure C, no .m file).
+ * Link with: -framework Cocoa -framework QuartzCore -framework Metal -lobjc */
+#include <objc/objc.h>
+#include <objc/runtime.h>
+#include <objc/message.h>
+
+typedef struct { double x, y, w, h; } ErisNSRect;
+typedef struct { double x, y; } ErisNSPoint;
+typedef struct { double w, h; } ErisNSSize;
+
+static id g_nswin = NULL;
+static id g_nsview = NULL;
+static id g_nslayer = NULL;
+static id g_nsapp = NULL;
+static unsigned long g_mac_flags = 0;
+
+#define MSG_FN(R, ...) ((R (*)(id, SEL, ##__VA_ARGS__))objc_msgSend)
+static id mac_cls(const char *n) { return (id)objc_getClass(n); }
+static SEL mac_sel(const char *n) { return sel_registerName(n); }
+static id mac_send0(id r, const char *s) { return MSG_FN(id)(r, mac_sel(s)); }
+static id mac_send1(id r, const char *s, id a) { return MSG_FN(id, id)(r, mac_sel(s), a); }
+static void mac_send_bool(id r, const char *s, BOOL a) { MSG_FN(void, BOOL)(r, mac_sel(s), a); }
+static id mac_nsstring(const char *s) {
+    return MSG_FN(id, const char *)(mac_cls("NSString"), mac_sel("stringWithUTF8String:"), s ? s : "");
+}
+static ErisNSRect mac_rect(id obj, const char *s) {
+    ErisNSRect r;
+    memset(&r, 0, sizeof(r));
+#if defined(__x86_64__)
+    ((void (*)(ErisNSRect *, id, SEL))objc_msgSend_stret)(&r, obj, mac_sel(s));
 #else
-/* macOS / other platforms: expose Metal layer hook on Apple, clean no-op window API otherwise. */
+    r = ((ErisNSRect (*)(id, SEL))objc_msgSend)(obj, mac_sel(s));
+#endif
+    return r;
+}
+
+static int32_t mac_keycode_to_eris(unsigned short kc) {
+    switch (kc) {
+        case 0: return 'A'; case 1: return 'S'; case 2: return 'D'; case 3: return 'F';
+        case 4: return 'H'; case 5: return 'G'; case 6: return 'Z'; case 7: return 'X';
+        case 8: return 'C'; case 9: return 'V'; case 11: return 'B'; case 12: return 'Q';
+        case 13: return 'W'; case 14: return 'E'; case 15: return 'R'; case 16: return 'Y';
+        case 17: return 'T'; case 18: return '1'; case 19: return '2'; case 20: return '3';
+        case 21: return '4'; case 22: return '6'; case 23: return '5'; case 25: return '9';
+        case 26: return '7'; case 28: return '8'; case 29: return '0'; case 31: return 'O';
+        case 32: return 'U'; case 34: return 'I'; case 35: return 'P'; case 37: return 'L';
+        case 38: return 'J'; case 40: return 'K'; case 45: return 'N'; case 46: return 'M';
+        case 49: return 32;  case 48: return 128; case 36: case 76: return 129;
+        case 53: return 130; case 51: return 131;
+        case 123: return 132; case 124: return 133; case 126: return 134; case 125: return 135;
+        case 56: case 60: return 136;
+        case 59: case 62: case 55: case 54: return 137;
+        case 58: case 61: return 138;
+        default: return 0;
+    }
+}
+
+static void mac_flags_changed(unsigned long flags) {
+    static const struct { unsigned long mask; int32_t code; } m[] = {
+        {1UL << 17, 136}, {1UL << 18, 137}, {1UL << 19, 138}, {1UL << 20, 137},
+    };
+    for (int i = 0; i < 4; i++) {
+        int was = (g_mac_flags & m[i].mask) != 0;
+        int now = (flags & m[i].mask) != 0;
+        if (was != now) push_win_event(now ? 1 : 2, m[i].code, 0);
+    }
+    g_mac_flags = flags;
+}
+
+int32_t eris_wgpu_surface_attach_metal_layer(void *metal_layer, int32_t width, int32_t height) {
+    if (!metal_layer) return -1;
+    if (!g_device) {
+        if (eris_wgpu_init() != 0) return -2;
+    }
+    release_surface_resources();
+    WGPUSurfaceSourceMetalLayer msrc;
+    memset(&msrc, 0, sizeof(msrc));
+    msrc.chain.sType = WGPUSType_SurfaceSourceMetalLayer;
+    msrc.layer = metal_layer;
+    WGPUSurfaceDescriptor sdesc;
+    memset(&sdesc, 0, sizeof(sdesc));
+    sdesc.nextInChain = &msrc.chain;
+    g_surface = wgpuInstanceCreateSurface(g_instance, &sdesc);
+    if (!g_surface || !configure_surface(width, height)) {
+        release_surface_resources();
+        return -3;
+    }
+    g_win_open = 1;
+    return 0;
+}
+
+int32_t eris_wgpu_window_open(const char *title, int32_t width, int32_t height, int32_t resizable) {
+    if (g_win_open) return 0;
+    if (!g_device) {
+        if (eris_wgpu_init() != 0) return -1;
+    }
+    int32_t w = width > 0 ? width : 640;
+    int32_t h = height > 0 ? height : 480;
+
+    g_nsapp = mac_send0(mac_cls("NSApplication"), "sharedApplication");
+    if (!g_nsapp) return -2;
+    MSG_FN(BOOL, long)(g_nsapp, mac_sel("setActivationPolicy:"), 0 /* Regular */);
+
+    unsigned long style = 1 | 2 | 4 | (resizable ? 8 : 0); /* titled|closable|miniaturizable|resizable */
+    ErisNSRect frame = {120.0, 120.0, (double)w, (double)h};
+    id win = mac_send0(mac_cls("NSWindow"), "alloc");
+    win = MSG_FN(id, ErisNSRect, unsigned long, unsigned long, BOOL)(
+        win, mac_sel("initWithContentRect:styleMask:backing:defer:"),
+        frame, style, 2UL /* buffered */, NO);
+    if (!win) return -2;
+    mac_send_bool(win, "setReleasedWhenClosed:", NO);
+    mac_send_bool(win, "setAcceptsMouseMovedEvents:", YES);
+    MSG_FN(void, id)(win, mac_sel("setTitle:"), mac_nsstring(title && title[0] ? title : "ErisScript"));
+
+    id view = mac_send0(win, "contentView");
+    mac_send_bool(view, "setWantsLayer:", YES);
+    id layer = mac_send0(mac_cls("CAMetalLayer"), "layer");
+    if (!layer) return -3;
+    mac_send1(view, "setLayer:", layer);
+
+    MSG_FN(void, id)(win, mac_sel("makeKeyAndOrderFront:"), (id)NULL);
+    mac_send_bool(g_nsapp, "activateIgnoringOtherApps:", YES);
+    mac_send0(g_nsapp, "finishLaunching");
+
+    g_nswin = win; g_nsview = view; g_nslayer = layer;
+    int32_t rc = eris_wgpu_surface_attach_metal_layer((void *)layer, w, h);
+    if (rc != 0) {
+        MSG_FN(void, id)(win, mac_sel("orderOut:"), (id)NULL);
+        g_nswin = g_nsview = g_nslayer = NULL;
+        return rc;
+    }
+    g_win_open = 1;
+    g_event_count = 0;
+    g_mac_flags = 0;
+    return 0;
+}
+
+void eris_wgpu_window_close(void) {
+    release_surface_resources();
+    if (g_nswin) {
+        MSG_FN(void)(g_nswin, mac_sel("close"));
+        g_nswin = g_nsview = g_nslayer = NULL;
+    }
+    g_win_open = 0;
+    g_event_count = 0;
+}
+
+void eris_wgpu_window_set_title(const char *title) {
+    if (!g_nswin || !title) return;
+    MSG_FN(void, id)(g_nswin, mac_sel("setTitle:"), mac_nsstring(title));
+}
+
+void eris_wgpu_window_set_size(int32_t width, int32_t height) {
+    if (!g_nswin || width <= 0 || height <= 0) return;
+    ErisNSSize sz = {(double)width, (double)height};
+    MSG_FN(void, ErisNSSize)(g_nswin, mac_sel("setContentSize:"), sz);
+    configure_surface(width, height);
+}
+
+int32_t eris_wgpu_window_poll(void) {
+    g_event_count = 0;
+    if (!g_win_open || !g_nswin) return 0;
+    id pool = mac_send0(mac_send0(mac_cls("NSAutoreleasePool"), "alloc"), "init");
+    id mode = mac_nsstring("kCFRunLoopDefaultMode");
+    for (;;) {
+        id ev = MSG_FN(id, unsigned long, id, id, BOOL)(
+            g_nsapp, mac_sel("nextEventMatchingMask:untilDate:inMode:dequeue:"),
+            (unsigned long)-1, (id)NULL, mode, YES);
+        if (!ev) break;
+        unsigned long type = MSG_FN(unsigned long)(ev, mac_sel("type"));
+        id evwin = mac_send0(ev, "window");
+        int ours = (evwin == g_nswin);
+        int swallow = 0;
+        ErisNSRect cr = mac_rect(mac_send0(g_nswin, "contentView"), "frame");
+        double cw = cr.w, ch = cr.h;
+        if (ours) {
+            ErisNSPoint p;
+            p.x = p.y = 0;
+            int is_mouse = (type >= 1 && type <= 7) || type == 22 || type == 25 || type == 26 || type == 27;
+            int32_t mx = 0, my = 0, inside = 0;
+            if (is_mouse) {
+                p = MSG_FN(ErisNSPoint)(ev, mac_sel("locationInWindow"));
+                mx = (int32_t)p.x;
+                my = (int32_t)(ch - p.y);
+                inside = (p.x >= 0 && p.y >= 0 && p.x < cw && p.y < ch);
+            }
+            switch (type) {
+                case 5: case 6: case 7: case 27: /* moved / dragged */
+                    if (inside) push_win_event(3, mx, my);
+                    swallow = 1; break;
+                case 1: case 3: case 25:
+                    if (inside) {
+                        int32_t b = (type == 1) ? 0 : (type == 3 ? 2 : 1);
+                        push_win_event(3, mx, my);
+                        push_win_event(4, b, 0);
+                        swallow = 1;
+                    }
+                    break;
+                case 2: case 4: case 26:
+                    if (inside) {
+                        int32_t b = (type == 2) ? 0 : (type == 4 ? 2 : 1);
+                        push_win_event(5, b, 0);
+                        swallow = 1;
+                    }
+                    break;
+                case 22: {
+                    double dy = MSG_FN(double)(ev, mac_sel("scrollingDeltaY"));
+                    if (dy > 0.0) push_win_event(6, 0, 1);
+                    else if (dy < 0.0) push_win_event(6, 0, -1);
+                    swallow = 1; break;
+                }
+                case 10: case 11: {
+                    unsigned short kc = MSG_FN(unsigned short)(ev, mac_sel("keyCode"));
+                    int32_t code = mac_keycode_to_eris(kc);
+                    push_win_event(type == 10 ? 1 : 2, code, 0);
+                    if (type == 10) {
+                        id chars = mac_send0(ev, "characters");
+                        const char *u = chars ? MSG_FN(const char *)(chars, mac_sel("UTF8String")) : NULL;
+                        if (u && u[0] && !u[1] && (unsigned char)u[0] >= 32 && (unsigned char)u[0] <= 126)
+                            push_win_event(8, (int32_t)(unsigned char)u[0], 0);
+                    }
+                    swallow = 1; break;
+                }
+                case 12:
+                    mac_flags_changed(MSG_FN(unsigned long)(ev, mac_sel("modifierFlags")));
+                    swallow = 1; break;
+                default: break;
+            }
+        }
+        if (!swallow) MSG_FN(void, id)(g_nsapp, mac_sel("sendEvent:"), ev);
+    }
+    MSG_FN(void)(g_nsapp, mac_sel("updateWindows"));
+
+    /* closed by the user? (hidden and not minimized) */
+    BOOL vis = MSG_FN(BOOL)(g_nswin, mac_sel("isVisible"));
+    BOOL mini = MSG_FN(BOOL)(g_nswin, mac_sel("isMiniaturized"));
+    if (!vis && !mini) {
+        g_win_open = 0;
+    } else {
+        ErisNSRect r = mac_rect(mac_send0(g_nswin, "contentView"), "frame");
+        int32_t nw = (int32_t)r.w, nh = (int32_t)r.h;
+        if (nw > 0 && nh > 0 && (nw != g_win_w || nh != g_win_h)) {
+            configure_surface(nw, nh);
+            push_win_event(7, nw, nh);
+        }
+    }
+    MSG_FN(void)(pool, mac_sel("drain"));
+    if (!g_win_open) eris_wgpu_window_close();
+    return g_win_open;
+}
+
+#else
+/* Other platforms: clean no-op window API. */
 int32_t eris_wgpu_window_open(const char *title, int32_t width, int32_t height, int32_t resizable) {
     (void)title; (void)width; (void)height; (void)resizable;
     return -1;
@@ -3106,27 +3358,5 @@ int32_t eris_wgpu_window_poll(void) {
     return g_win_open;
 }
 
-#ifdef __APPLE__
-int32_t eris_wgpu_surface_attach_metal_layer(void *metal_layer, int32_t width, int32_t height) {
-    if (!metal_layer) return -1;
-    if (!g_device) {
-        if (eris_wgpu_init() != 0) return -2;
-    }
-    release_surface_resources();
-    WGPUSurfaceSourceMetalLayer msrc;
-    memset(&msrc, 0, sizeof(msrc));
-    msrc.chain.sType = WGPUSType_SurfaceSourceMetalLayer;
-    msrc.layer = metal_layer;
-    WGPUSurfaceDescriptor sdesc;
-    memset(&sdesc, 0, sizeof(sdesc));
-    sdesc.nextInChain = &msrc.chain;
-    g_surface = wgpuInstanceCreateSurface(g_instance, &sdesc);
-    if (!g_surface || !configure_surface(width, height)) {
-        release_surface_resources();
-        return -3;
-    }
-    g_win_open = 1;
-    return 0;
-}
 #endif
-#endif
+

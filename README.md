@@ -267,3 +267,15 @@ app.startLoop();
 ## License / ライセンス
 
 MIT — Copyright (c) 2026 ErisScript Organization
+
+### Unified entry point (desktop = Web)
+
+Libraries built on eris-wgpu (eriten `runGame`, eris-phaser `Game.run()`, wgpui-kit `App.runWindow`) share **one code path**:
+on desktop they block in the native loop; on the Web (`wgpuIsWeb()`) they register a per-frame callback with
+`wgpuWebSetFrame(fn)` and return. The JS loader drives it through the exported `eris_web_frame(dtMs)`
+(requires ErisScript >= v1.4.3). Write a plain `main()` that calls `runGame(...)` and end the file with `main();`.
+
+### macOS
+
+`eris_wgpu_window_open` now creates a native Cocoa `NSWindow` + `CAMetalLayer` (pure C via the Objective-C runtime) with
+keyboard/mouse/wheel/resize events. Link with `-framework Cocoa -framework QuartzCore -framework Metal -lobjc`.
