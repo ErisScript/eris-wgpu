@@ -16,7 +16,7 @@ $OutDir = Split-Path -Parent $Out
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $Obj = Join-Path $env:TEMP ("eris_wgpu_" + [guid]::NewGuid().ToString("N") + ".obj")
 try {
-    & cl /nologo /O2 /W4 /WX /I "$IncDir" /c "$Root\native\eris_wgpu.c" "/Fo$Obj"
+    & cl /nologo /O2 /W4 /WX /utf-8 /I "$IncDir" /c "$Root\native\eris_wgpu.c" "/Fo$Obj"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & lib /nologo "/OUT:$Out" "$Obj"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

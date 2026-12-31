@@ -1,0 +1,122 @@
+// Compute demo (Roadmap #34) — the two roadmap sample shapes running
+// headlessly on the real GPU, each cross-checked against a CPU simulation:
+//   1. A 100,000-particle simulation (interleaved x/y/vx/vy f32 buffer,
+//      in-place kernel: gravity, floor bounce), stepped and verified.
+//   2. An image filter (per-channel brightness/contrast over an RGBA f32
+//      buffer), verified.
+// All constants are dyadic rationals, exact in f32, so GPU results must
+// match the CPU bit-for-bit; any mismatch aborts with a non-zero exit.
+//
+// Build & run (from the repo root, prebuilt bundle in place):
+//   eris build examples/compute_demo.ers --release \
+//     -I native -I native/vendor -L prebuilt/windows-x86_64 \
+//     --link eris_wgpu --link wgpu_native -o compute_demo
+//   ./compute_demo
+
+import {
+  wgpuInit, wgpuShutdown, wgpuAdapterInfo,
+  wgpuComputeWorkgroups, wgpuBufferCreateF32,
+  ComputeBuffer,
+  newComputeBufferF32, newComputeShaderF32,
+} from "../src/lib.ers";
+
+function expect(cond: bool, msg: string): void {
+  if (!cond) {
+    throw new Error(`DEMO FAIL: ${msg}`);
+  }
+}
+
+// ---------- 1) 100,000-particle simulation ----------
+const particleCount: int = 100000;
+const steps: int = 3;
+const gravity: float64 = 0.0078125; // 1/128 per step
+
+const pvals: float64[] = [];
+for (let i = 0; i < particleCount; i++) {
+  pvals.push((i % 64) * 0.25);                    // x
+  pvals.push(10.0 + (i % 32) * 0.5);              // y
+  pvals.push(i % 2 === 0 ? 0.125 : -0.0625);      // vx
+  pvals.push(0.0);                                // vy
+}
+const particles = newComputeBufferF32(pvals);
+const sim = newComputeShaderF32(
+  "fn eris_compute(id: u32) {\n" +
+  "  let n = arrayLength(&eris_data0) / 4u;\n" +
+  "  if (id >= n) { return; }\n" +
+  "  let b = id * 4u;\n" +
+  "  var vy = eris_data0[b + 3u] - 0.0078125;\n" +
+  "  var y = eris_data0[b + 1u] + vy;\n" +
+  "  if (y < 0.0) { y = 0.0; vy = -vy * 0.5; }\n" +
+  "  eris_data0[b] = eris_data0[b] + eris_data0[b + 2u];\n" +
+  "  eris_data0[b + 1u] = y;\n" +
+  "  eris_data0[b + 3u] = vy;\n" +
+  "}\n"
+);
+for (let s = 0; s < steps; s++) {
+  sim.dispatch1(particles, wgpuComputeWorkgroups(particleCount));
+}
+particles.download();
+
+// CPU reference simulation over the same initial values.
+const cpu: float64[] = [];
+for (let i = 0; i < pvals.length; i++) {
+  cpu.push(pvals[i]);
+}
+for (let s = 0; s < steps; s++) {
+  for (let i = 0; i < particleCount; i++) {
+    const b = i * 4;
+    let vy = cpu[b + 3] - gravity;
+    let y = cpu[b + 1] + vy;
+    if (y < 0.0) { y = 0.0; vy = -vy * 0.5; }
+    cpu[b] = cpu[b] + cpu[b + 2];
+    cpu[b + 1] = y;
+    cpu[b + 3] = vy;
+  }
+}
+let badP: int = 0;
+let checksum: float64 = 0.0;
+for (let i = 0; i < particleCount * 4; i++) {
+  if (particles.getF32(i) !== cpu[i]) { badP = badP + 1; }
+  checksum = checksum + particles.getF32(i);
+}
+expect(badP === 0, `particle simulation diverged from CPU in ${badP} elements`);
+console.log(`particles: ${particleCount} x ${steps} steps OK, checksum=${checksum}`);
+console.log(`  particle 0: x=${particles.getF32(0)} y=${particles.getF32(1)} vx=${particles.getF32(2)} vy=${particles.getF32(3)}`);
+sim.dispose();
+particles.dispose();
+
+// ---------- 2) Image filter over an RGBA f32 buffer ----------
+// 256x256 RGBA image as a flat f32 buffer; in-place per-channel
+// brightness/contrast: c' = clamp(c * 1.25 + 0.0625, 0, 1), alpha untouched.
+const imgElems: int = 256 * 256 * 4;
+const ivals: float64[] = [];
+for (let i = 0; i < imgElems; i++) {
+  ivals.push((i % 16) * 0.0625);
+}
+const img = newComputeBufferF32(ivals);
+const filter = newComputeShaderF32(
+  "fn eris_compute(id: u32) {\n" +
+  "  if (id >= arrayLength(&eris_data0)) { return; }\n" +
+  "  if (id % 4u == 3u) { return; }\n" +
+  "  eris_data0[id] = clamp(eris_data0[id] * 1.25 + 0.0625, 0.0, 1.0);\n" +
+  "}\n"
+);
+filter.dispatch1(img, wgpuComputeWorkgroups(imgElems));
+img.download();
+let badF: int = 0;
+for (let i = 0; i < imgElems; i++) {
+  let expected = (i % 16) * 0.0625;
+  if (i % 4 !== 3) {
+    expected = expected * 1.25 + 0.0625;
+    if (expected > 1.0) { expected = 1.0; }
+  }
+  if (img.getF32(i) !== expected) { badF = badF + 1; }
+}
+expect(badF === 0, `image filter diverged from CPU in ${badF} elements`);
+console.log(`image filter: 256x256 RGBA OK, px(0..3) = ${img.getF32(0)}, ${img.getF32(1)}, ${img.getF32(2)}, ${img.getF32(3)}`);
+filter.dispose();
+img.dispose();
+
+console.log(`adapter: ${wgpuAdapterInfo()}`);
+wgpuShutdown();
+console.log("COMPUTE DEMO OK");

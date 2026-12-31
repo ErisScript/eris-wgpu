@@ -170,6 +170,40 @@ void eris_wgpu_draw_triangles_shader4(
     int32_t blend_mode, int32_t filter_mode
 );
 
+/* ---- Compute Shader API (Roadmap #34) ----
+ * Storage buffers hold 4-byte elements with CPU staging, mirroring the image
+ * staging model: set_* writes staging (marks dirty), upload pushes staging to
+ * the GPU, download pulls GPU contents back into staging synchronously.
+ * Staging is bit-level: set_f32/get_u32 (and vice versa) bitcast.
+ * elem_kind: 0 = f32, 1 = u32. Handles >= 1, negative on failure. */
+int32_t eris_wgpu_cbuffer_create(int32_t count, int32_t elem_kind);
+void eris_wgpu_cbuffer_destroy(int32_t id);
+int32_t eris_wgpu_cbuffer_count(int32_t id);
+void eris_wgpu_cbuffer_set_f32(int32_t id, int32_t idx, double value);
+double eris_wgpu_cbuffer_get_f32(int32_t id, int32_t idx);
+void eris_wgpu_cbuffer_set_u32(int32_t id, int32_t idx, int32_t value);
+int32_t eris_wgpu_cbuffer_get_u32(int32_t id, int32_t idx);
+void eris_wgpu_cbuffer_upload(int32_t id);
+/* Copy GPU contents back into CPU staging, blocking until complete.
+ * Returns 0 on success, negative on failure. */
+int32_t eris_wgpu_cbuffer_download(int32_t id);
+
+/* Compute pipelines from a WGSL body defining `fn eris_compute(id: u32)`.
+ * The bridge prepends group(0) bindings eris_data0 (binding 0) and
+ * eris_data1 (binding 1), both var<storage, read_write> arrays typed f32
+ * (create_f32) or u32 (create_u32), and appends a @workgroup_size(64)
+ * main wrapper calling eris_compute(gid.x). Bodies must bounds-check id
+ * against arrayLength. Returns handle >= 1, or negative on failure
+ * (validation detail in eris_wgpu_last_error). */
+int32_t eris_wgpu_compute_create_f32(const char *wgsl_body);
+int32_t eris_wgpu_compute_create_u32(const char *wgsl_body);
+void eris_wgpu_compute_destroy(int32_t id);
+/* Dispatch workgroups_x workgroups of 64 threads. Binds buf0 -> eris_data0
+ * and buf1 -> eris_data1 (buf1 <= 0 reuses buf0, for in-place kernels).
+ * Dirty staging is uploaded first. Returns 0 on success, negative on
+ * failure (validation detail in eris_wgpu_last_error). */
+int32_t eris_wgpu_compute_dispatch(int32_t compute_id, int32_t buf0, int32_t buf1, int32_t workgroups_x);
+
 /* OS window + WGPUSurface swapchain & input event pump.
  * Event types: 1=keyDown, 2=keyUp, 3=mouseMove, 4=mouseDown, 5=mouseUp, 6=wheel, 7=resize, 8=char. */
 int32_t eris_wgpu_window_open(const char *title, int32_t width, int32_t height, int32_t resizable);

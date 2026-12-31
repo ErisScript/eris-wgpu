@@ -27,6 +27,9 @@
 #define ERIS_WGPU_MAX_CHARS       4096
 #define ERIS_WGPU_MAX_BATCH_QUADS 4096
 #define ERIS_WGPU_MAX_EVENTS      256
+#define ERIS_WGPU_INIT_CBUFFERS   64
+#define ERIS_WGPU_INIT_COMPUTES   32
+#define ERIS_WGPU_COMPUTE_WG      64 /* must match @workgroup_size in COMPUTE_SUFFIX */
 
 typedef struct {
     int32_t in_use;
@@ -88,6 +91,23 @@ typedef struct {
     WGPURenderPipeline tri_pipes[ERIS_WGPU_BLEND_COUNT];
     float u[8][4];
 } ErisWgpuShader;
+
+typedef struct {
+    int32_t in_use;
+    int32_t count;     /* element count (4 bytes per element) */
+    int32_t elem_kind; /* 0 = f32, 1 = u32 (create-time label; staging is bit-level) */
+    int32_t dirty;
+    uint32_t *stage;   /* CPU staging, count * 4 bytes */
+    WGPUBuffer buf;
+} ErisWgpuCBuffer;
+
+typedef struct {
+    int32_t in_use;
+    WGPUShaderModule mod;
+    WGPUBindGroupLayout bgl;
+    WGPUPipelineLayout pl;
+    WGPUComputePipeline pipe;
+} ErisWgpuCompute;
 
 typedef struct {
     float width, height;
@@ -196,6 +216,10 @@ static WGPUBindGroup g_vec_bg = NULL;
 
 static ErisWgpuImage *g_images = NULL;
 static int32_t g_image_cap = 0;
+static ErisWgpuCBuffer *g_cbuffers = NULL;
+static int32_t g_cbuffer_cap = 0;
+static ErisWgpuCompute *g_computes = NULL;
+static int32_t g_compute_cap = 0;
 static char g_adapter_name[256] = "unknown";
 static char g_last_error[1024] = "";
 static int32_t g_draw_call_count = 0;
@@ -859,6 +883,42 @@ static ErisWgpuShader *get_shader(int32_t shader_id) {
     return sh->in_use ? sh : NULL;
 }
 
+static int ensure_cbuffer_cap(int32_t min_cap) {
+    if (min_cap <= g_cbuffer_cap) return 1;
+    int32_t ncap = g_cbuffer_cap == 0 ? ERIS_WGPU_INIT_CBUFFERS : g_cbuffer_cap;
+    while (ncap < min_cap) ncap *= 2;
+    ErisWgpuCBuffer *arr = (ErisWgpuCBuffer *)realloc(g_cbuffers, (size_t)ncap * sizeof(ErisWgpuCBuffer));
+    if (!arr) return 0;
+    memset(arr + g_cbuffer_cap, 0, (size_t)(ncap - g_cbuffer_cap) * sizeof(ErisWgpuCBuffer));
+    g_cbuffers = arr;
+    g_cbuffer_cap = ncap;
+    return 1;
+}
+
+static int ensure_compute_cap(int32_t min_cap) {
+    if (min_cap <= g_compute_cap) return 1;
+    int32_t ncap = g_compute_cap == 0 ? ERIS_WGPU_INIT_COMPUTES : g_compute_cap;
+    while (ncap < min_cap) ncap *= 2;
+    ErisWgpuCompute *arr = (ErisWgpuCompute *)realloc(g_computes, (size_t)ncap * sizeof(ErisWgpuCompute));
+    if (!arr) return 0;
+    memset(arr + g_compute_cap, 0, (size_t)(ncap - g_compute_cap) * sizeof(ErisWgpuCompute));
+    g_computes = arr;
+    g_compute_cap = ncap;
+    return 1;
+}
+
+static ErisWgpuCBuffer *get_cbuffer(int32_t id) {
+    if (!g_cbuffers || id < 1 || id > g_cbuffer_cap) return NULL;
+    ErisWgpuCBuffer *cb = &g_cbuffers[id - 1];
+    return cb->in_use ? cb : NULL;
+}
+
+static ErisWgpuCompute *get_compute(int32_t id) {
+    if (!g_computes || id < 1 || id > g_compute_cap) return NULL;
+    ErisWgpuCompute *cp = &g_computes[id - 1];
+    return cp->in_use ? cp : NULL;
+}
+
 static WGPURenderPipeline get_shader_rect_pipe(ErisWgpuShader *sh, int32_t blend_mode) {
     int32_t bm = clamp_blend(blend_mode);
     if (sh->rect_pipes[bm]) return sh->rect_pipes[bm];
@@ -1269,6 +1329,18 @@ void eris_wgpu_shutdown(void) {
     free(g_images);
     g_images = NULL;
     g_image_cap = 0;
+    for (int32_t i = 1; i <= g_compute_cap; i++) {
+        eris_wgpu_compute_destroy(i);
+    }
+    free(g_computes);
+    g_computes = NULL;
+    g_compute_cap = 0;
+    for (int32_t i = 1; i <= g_cbuffer_cap; i++) {
+        eris_wgpu_cbuffer_destroy(i);
+    }
+    free(g_cbuffers);
+    g_cbuffers = NULL;
+    g_cbuffer_cap = 0;
     free(g_qbatch_verts);
     g_qbatch_verts = NULL;
     free(g_qbatch_indices);
@@ -2244,6 +2316,327 @@ void eris_wgpu_draw_triangles_shader(
     int32_t blend_mode, int32_t filter_mode
 ) {
     eris_wgpu_draw_triangles_shader4(dst_id, shader_id, src0_id, src1_id, 0, 0, blend_mode, filter_mode);
+}
+
+/* ---- Compute Shader API (Roadmap #34) ---- */
+static const char *COMPUTE_PREFIX_F32 =
+"@group(0) @binding(0) var<storage, read_write> eris_data0: array<f32>;\n"
+"@group(0) @binding(1) var<storage, read_write> eris_data1: array<f32>;\n";
+static const char *COMPUTE_PREFIX_U32 =
+"@group(0) @binding(0) var<storage, read_write> eris_data0: array<u32>;\n"
+"@group(0) @binding(1) var<storage, read_write> eris_data1: array<u32>;\n";
+static const char *COMPUTE_SUFFIX =
+"\n@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n"
+"  eris_compute(gid.x);\n"
+"}\n";
+
+int32_t eris_wgpu_cbuffer_create(int32_t count, int32_t elem_kind) {
+    if (!g_device) {
+        if (eris_wgpu_init() != 0) return -1;
+    }
+    if (count <= 0 || count > (1 << 28)) return -2;
+    if (elem_kind != 0 && elem_kind != 1) return -2;
+    int32_t slot = -1;
+    for (int32_t i = 0; i < g_cbuffer_cap; i++) {
+        if (!g_cbuffers[i].in_use) { slot = i; break; }
+    }
+    if (slot < 0) {
+        int32_t old_cap = g_cbuffer_cap;
+        if (!ensure_cbuffer_cap(old_cap == 0 ? ERIS_WGPU_INIT_CBUFFERS : old_cap * 2)) return -3;
+        slot = old_cap;
+    }
+    uint32_t *stage = (uint32_t *)calloc((size_t)count, 4u);
+    if (!stage) return -4;
+    WGPUBufferDescriptor bdesc;
+    memset(&bdesc, 0, sizeof(bdesc));
+    bdesc.label = sv("eris_wgpu_cbuffer");
+    bdesc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc;
+    bdesc.size = (uint64_t)count * 4u;
+    WGPUBuffer buf = wgpuDeviceCreateBuffer(g_device, &bdesc);
+    if (!buf) { free(stage); return -5; }
+    ErisWgpuCBuffer *cb = &g_cbuffers[slot];
+    memset(cb, 0, sizeof(*cb));
+    cb->in_use = 1;
+    cb->count = count;
+    cb->elem_kind = elem_kind;
+    cb->dirty = 0;
+    cb->stage = stage;
+    cb->buf = buf;
+    return slot + 1;
+}
+
+void eris_wgpu_cbuffer_destroy(int32_t id) {
+    ErisWgpuCBuffer *cb = get_cbuffer(id);
+    if (!cb) return;
+    if (cb->buf) wgpuBufferRelease(cb->buf);
+    free(cb->stage);
+    memset(cb, 0, sizeof(*cb));
+}
+
+int32_t eris_wgpu_cbuffer_count(int32_t id) {
+    ErisWgpuCBuffer *cb = get_cbuffer(id);
+    return cb ? cb->count : 0;
+}
+
+void eris_wgpu_cbuffer_set_f32(int32_t id, int32_t idx, double value) {
+    ErisWgpuCBuffer *cb = get_cbuffer(id);
+    if (!cb || idx < 0 || idx >= cb->count) return;
+    float f = (float)value;
+    memcpy(&cb->stage[idx], &f, 4u);
+    cb->dirty = 1;
+}
+
+double eris_wgpu_cbuffer_get_f32(int32_t id, int32_t idx) {
+    ErisWgpuCBuffer *cb = get_cbuffer(id);
+    if (!cb || idx < 0 || idx >= cb->count) return 0.0;
+    float f;
+    memcpy(&f, &cb->stage[idx], 4u);
+    return (double)f;
+}
+
+void eris_wgpu_cbuffer_set_u32(int32_t id, int32_t idx, int32_t value) {
+    ErisWgpuCBuffer *cb = get_cbuffer(id);
+    if (!cb || idx < 0 || idx >= cb->count) return;
+    cb->stage[idx] = (uint32_t)value;
+    cb->dirty = 1;
+}
+
+int32_t eris_wgpu_cbuffer_get_u32(int32_t id, int32_t idx) {
+    ErisWgpuCBuffer *cb = get_cbuffer(id);
+    if (!cb || idx < 0 || idx >= cb->count) return 0;
+    return (int32_t)cb->stage[idx];
+}
+
+void eris_wgpu_cbuffer_upload(int32_t id) {
+    ErisWgpuCBuffer *cb = get_cbuffer(id);
+    if (!cb || !cb->dirty || !g_queue) return;
+    wgpuQueueWriteBuffer(g_queue, cb->buf, 0, cb->stage, (size_t)cb->count * 4u);
+    cb->dirty = 0;
+}
+
+int32_t eris_wgpu_cbuffer_download(int32_t id) {
+    ErisWgpuCBuffer *cb = get_cbuffer(id);
+    if (!cb || !g_device) return -1;
+    uint64_t byte_size = (uint64_t)cb->count * 4u;
+    WGPUBufferDescriptor bdesc;
+    memset(&bdesc, 0, sizeof(bdesc));
+    bdesc.label = sv("eris_wgpu_cbuffer_readback");
+    bdesc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    bdesc.size = byte_size;
+    WGPUBuffer rbuf = wgpuDeviceCreateBuffer(g_device, &bdesc);
+    if (!rbuf) return -2;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, cb->buf, 0, rbuf, 0, byte_size);
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, NULL);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(g_queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+    MapReq mst;
+    memset(&mst, 0, sizeof(mst));
+    WGPUBufferMapCallbackInfo mcb;
+    memset(&mcb, 0, sizeof(mcb));
+    mcb.mode = WGPUCallbackMode_AllowSpontaneous;
+    mcb.callback = on_map;
+    mcb.userdata1 = &mst;
+    wgpuBufferMapAsync(rbuf, WGPUMapMode_Read, 0, (size_t)byte_size, mcb);
+    wgpuDevicePoll(g_device, true, NULL);
+    if (!mst.done || mst.status != WGPUMapAsyncStatus_Success) {
+        wgpuBufferRelease(rbuf);
+        return -3;
+    }
+    const void *mapped = wgpuBufferGetConstMappedRange(rbuf, 0, (size_t)byte_size);
+    if (!mapped) {
+        wgpuBufferUnmap(rbuf);
+        wgpuBufferRelease(rbuf);
+        return -4;
+    }
+    memcpy(cb->stage, mapped, (size_t)byte_size);
+    wgpuBufferUnmap(rbuf);
+    wgpuBufferRelease(rbuf);
+    cb->dirty = 0;
+    return 0;
+}
+
+static int32_t compute_create_impl(const char *wgsl_body, int32_t elem_kind) {
+    if (!g_device) {
+        if (eris_wgpu_init() != 0) return -1;
+    }
+    if (!wgsl_body || wgsl_body[0] == '\0') return -2;
+    int32_t slot = -1;
+    for (int32_t i = 0; i < g_compute_cap; i++) {
+        if (!g_computes[i].in_use) { slot = i; break; }
+    }
+    if (slot < 0) {
+        int32_t old_cap = g_compute_cap;
+        if (!ensure_compute_cap(old_cap == 0 ? ERIS_WGPU_INIT_COMPUTES : old_cap * 2)) return -3;
+        slot = old_cap;
+    }
+    const char *prefix = elem_kind == 1 ? COMPUTE_PREFIX_U32 : COMPUTE_PREFIX_F32;
+    size_t lp = strlen(prefix);
+    size_t lb = strlen(wgsl_body);
+    size_t ls = strlen(COMPUTE_SUFFIX);
+    char *full = (char *)malloc(lp + lb + ls + 1u);
+    if (!full) return -4;
+    memcpy(full, prefix, lp);
+    memcpy(full + lp, wgsl_body, lb);
+    memcpy(full + lp + lb, COMPUTE_SUFFIX, ls);
+    full[lp + lb + ls] = '\0';
+
+    g_last_error[0] = '\0';
+    ErrorScopeReq es;
+    memset(&es, 0, sizeof(es));
+    wgpuDevicePushErrorScope(g_device, WGPUErrorFilter_Validation);
+
+    WGPUShaderSourceWGSL src_wgsl;
+    memset(&src_wgsl, 0, sizeof(src_wgsl));
+    src_wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    src_wgsl.code = sv(full);
+    WGPUShaderModuleDescriptor smd;
+    memset(&smd, 0, sizeof(smd));
+    smd.nextInChain = &src_wgsl.chain;
+    smd.label = sv("eris_wgpu_compute_shader");
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(g_device, &smd);
+    free(full);
+
+    WGPUBindGroupLayoutEntry entries[2];
+    memset(entries, 0, sizeof(entries));
+    for (int i = 0; i < 2; i++) {
+        entries[i].binding = (uint32_t)i;
+        entries[i].visibility = WGPUShaderStage_Compute;
+        entries[i].buffer.type = WGPUBufferBindingType_Storage;
+        entries[i].buffer.hasDynamicOffset = WGPU_FALSE;
+        entries[i].buffer.minBindingSize = 0;
+    }
+    WGPUBindGroupLayoutDescriptor bgld;
+    memset(&bgld, 0, sizeof(bgld));
+    bgld.label = sv("eris_wgpu_compute_bgl");
+    bgld.entryCount = 2;
+    bgld.entries = entries;
+    WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(g_device, &bgld);
+
+    WGPUPipelineLayout pl = NULL;
+    if (bgl) {
+        WGPUPipelineLayoutDescriptor pld;
+        memset(&pld, 0, sizeof(pld));
+        pld.label = sv("eris_wgpu_compute_pl");
+        pld.bindGroupLayoutCount = 1;
+        pld.bindGroupLayouts = &bgl;
+        pl = wgpuDeviceCreatePipelineLayout(g_device, &pld);
+    }
+
+    WGPUComputePipeline pipe = NULL;
+    if (mod && pl) {
+        WGPUComputePipelineDescriptor cpd;
+        memset(&cpd, 0, sizeof(cpd));
+        cpd.label = sv("eris_wgpu_compute_pipe");
+        cpd.layout = pl;
+        cpd.compute.module = mod;
+        cpd.compute.entryPoint = sv("main");
+        pipe = wgpuDeviceCreateComputePipeline(g_device, &cpd);
+    }
+
+    WGPUPopErrorScopeCallbackInfo pcb;
+    memset(&pcb, 0, sizeof(pcb));
+    pcb.mode = WGPUCallbackMode_AllowSpontaneous;
+    pcb.callback = on_error_scope;
+    pcb.userdata1 = &es;
+    wgpuDevicePopErrorScope(g_device, pcb);
+    wgpuDevicePoll(g_device, true, NULL);
+
+    if ((es.done && es.type != WGPUErrorType_NoError) || !mod || !bgl || !pl || !pipe) {
+        if (pipe) wgpuComputePipelineRelease(pipe);
+        if (pl) wgpuPipelineLayoutRelease(pl);
+        if (bgl) wgpuBindGroupLayoutRelease(bgl);
+        if (mod) wgpuShaderModuleRelease(mod);
+        return -6;
+    }
+    ErisWgpuCompute *cp = &g_computes[slot];
+    memset(cp, 0, sizeof(*cp));
+    cp->in_use = 1;
+    cp->mod = mod;
+    cp->bgl = bgl;
+    cp->pl = pl;
+    cp->pipe = pipe;
+    return slot + 1;
+}
+
+int32_t eris_wgpu_compute_create_f32(const char *wgsl_body) {
+    return compute_create_impl(wgsl_body, 0);
+}
+
+int32_t eris_wgpu_compute_create_u32(const char *wgsl_body) {
+    return compute_create_impl(wgsl_body, 1);
+}
+
+void eris_wgpu_compute_destroy(int32_t id) {
+    ErisWgpuCompute *cp = get_compute(id);
+    if (!cp) return;
+    if (cp->pipe) wgpuComputePipelineRelease(cp->pipe);
+    if (cp->pl) wgpuPipelineLayoutRelease(cp->pl);
+    if (cp->bgl) wgpuBindGroupLayoutRelease(cp->bgl);
+    if (cp->mod) wgpuShaderModuleRelease(cp->mod);
+    memset(cp, 0, sizeof(*cp));
+}
+
+int32_t eris_wgpu_compute_dispatch(int32_t compute_id, int32_t buf0, int32_t buf1, int32_t workgroups_x) {
+    ErisWgpuCompute *cp = get_compute(compute_id);
+    ErisWgpuCBuffer *b0 = get_cbuffer(buf0);
+    ErisWgpuCBuffer *b1 = buf1 > 0 ? get_cbuffer(buf1) : b0;
+    if (!cp || !b0 || !b1 || !g_device) return -1;
+    if (workgroups_x <= 0) return -2;
+    eris_wgpu_cbuffer_upload(buf0);
+    if (buf1 > 0 && buf1 != buf0) eris_wgpu_cbuffer_upload(buf1);
+
+    WGPUBindGroupEntry entries[2];
+    memset(entries, 0, sizeof(entries));
+    entries[0].binding = 0;
+    entries[0].buffer = b0->buf;
+    entries[0].offset = 0;
+    entries[0].size = (uint64_t)b0->count * 4u;
+    entries[1].binding = 1;
+    entries[1].buffer = b1->buf;
+    entries[1].offset = 0;
+    entries[1].size = (uint64_t)b1->count * 4u;
+    WGPUBindGroupDescriptor bgd;
+    memset(&bgd, 0, sizeof(bgd));
+    bgd.label = sv("eris_wgpu_compute_bg");
+    bgd.layout = cp->bgl;
+    bgd.entryCount = 2;
+    bgd.entries = entries;
+    WGPUBindGroup bg = wgpuDeviceCreateBindGroup(g_device, &bgd);
+    if (!bg) return -3;
+
+    g_last_error[0] = '\0';
+    ErrorScopeReq es;
+    memset(&es, 0, sizeof(es));
+    wgpuDevicePushErrorScope(g_device, WGPUErrorFilter_Validation);
+
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
+    WGPUComputePassDescriptor pass_desc;
+    memset(&pass_desc, 0, sizeof(pass_desc));
+    pass_desc.label = sv("eris_wgpu_compute_pass");
+    WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, &pass_desc);
+    wgpuComputePassEncoderSetPipeline(pass, cp->pipe);
+    wgpuComputePassEncoderSetBindGroup(pass, 0, bg, 0, NULL);
+    wgpuComputePassEncoderDispatchWorkgroups(pass, (uint32_t)workgroups_x, 1, 1);
+    wgpuComputePassEncoderEnd(pass);
+    wgpuComputePassEncoderRelease(pass);
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, NULL);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(g_queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+    wgpuBindGroupRelease(bg);
+
+    WGPUPopErrorScopeCallbackInfo pcb;
+    memset(&pcb, 0, sizeof(pcb));
+    pcb.mode = WGPUCallbackMode_AllowSpontaneous;
+    pcb.callback = on_error_scope;
+    pcb.userdata1 = &es;
+    wgpuDevicePopErrorScope(g_device, pcb);
+    wgpuDevicePoll(g_device, true, NULL);
+
+    if (es.done && es.type != WGPUErrorType_NoError) return -4;
+    return 0;
 }
 
 void eris_wgpu_draw_rect(
