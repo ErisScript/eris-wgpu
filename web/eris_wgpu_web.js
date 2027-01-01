@@ -612,6 +612,13 @@ export async function createErisWgpuRuntime(options = {}) {
   let m3dMvp = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; // row-major
   let m3dRes = null; // lazy WebGPU pipeline resources
 
+  // Lit mesh staging + resources (Roadmap #33 slice 2)
+  let m3dlStageVerts = []; // 11 floats per vertex: xyz + rgb + uv + nrm
+  let m3dLight = [0, 0, 1, 1]; // direction TO the light (xyz), diffuse (w)
+  let m3dAmbient = 0;
+  let m3dlRes = null; // lazy WebGPU lit pipeline resources
+  let m3dlWhite = null; // { tex, view } 1x1 white fallback texture
+
   const MESH3D_WGSL = `
 struct ErisUniforms { mvp: mat4x4<f32>, };
 @group(0) @binding(0) var<uniform> u: ErisUniforms;
@@ -666,6 +673,168 @@ struct ErisVOut { @builtin(position) clip: vec4<f32>, @location(0) color: vec3<f
     });
     m3dRes = { module, bgl, pl, ubuf, bg, pipe };
     return m3dRes;
+  }
+
+  const MESH3D_LIT_WGSL = `
+struct ErisUniforms { mvp: mat4x4<f32>, light: vec4<f32>, params: vec4<f32>, };
+@group(0) @binding(0) var<uniform> u: ErisUniforms;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+struct ErisVIn { @location(0) pos: vec3<f32>, @location(1) color: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) nrm: vec3<f32>, };
+struct ErisVOut { @builtin(position) clip: vec4<f32>, @location(0) color: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) nrm: vec3<f32>, };
+@vertex fn vs_main(v: ErisVIn) -> ErisVOut {
+  var o: ErisVOut;
+  o.clip = u.mvp * vec4<f32>(v.pos, 1.0);
+  o.color = v.color;
+  o.uv = v.uv;
+  o.nrm = v.nrm;
+  return o;
+}
+@fragment fn fs_main(v: ErisVOut) -> @location(0) vec4<f32> {
+  let texel = textureSample(tex, samp, v.uv);
+  let n = normalize(v.nrm);
+  let l = normalize(u.light.xyz);
+  let diff = max(dot(n, l), 0.0) * u.light.w;
+  let shade = u.params.x + diff;
+  return vec4<f32>(texel.rgb * v.color * shade, texel.a);
+}
+`;
+
+  function ensureMesh3dLitRes() {
+    if (m3dlRes) return m3dlRes;
+    if (backend !== "webgpu" || !gpuDevice) return null;
+    const device = gpuDevice;
+    const module = device.createShaderModule({ code: MESH3D_LIT_WGSL });
+    const bgl = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform", minBindingSize: 96 } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float", viewDimension: "2d" } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+      ],
+    });
+    const pl = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+    const ubuf = device.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const pipe = device.createRenderPipeline({
+      layout: pl,
+      vertex: {
+        module, entryPoint: "vs_main",
+        buffers: [{
+          arrayStride: 44,
+          attributes: [
+            { format: "float32x3", offset: 0, shaderLocation: 0 },
+            { format: "float32x3", offset: 12, shaderLocation: 1 },
+            { format: "float32x2", offset: 24, shaderLocation: 2 },
+            { format: "float32x3", offset: 32, shaderLocation: 3 },
+          ],
+        }],
+      },
+      fragment: {
+        module, entryPoint: "fs_main",
+        targets: [{
+          format: "rgba8unorm",
+          blend: {
+            color: { operation: "add", srcFactor: "one", dstFactor: "zero" },
+            alpha: { operation: "add", srcFactor: "one", dstFactor: "zero" },
+          },
+        }],
+      },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+    });
+    m3dlRes = { module, bgl, pl, ubuf, pipe };
+    return m3dlRes;
+  }
+
+  function mesh3dWhiteView() {
+    if (!m3dlWhite) {
+      const tex = gpuDevice.createTexture({
+        size: [1, 1, 1],
+        format: "rgba8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      gpuQueue.writeTexture({ texture: tex }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4, rowsPerImage: 1 }, [1, 1, 1]);
+      m3dlWhite = { tex, view: tex.createView() };
+    }
+    return m3dlWhite.view;
+  }
+
+  // Lit render path, mirroring the native bridge's render_mesh3d_lit:
+  // same per-target depth cache, per-mesh texture bind groups cached
+  // per filter and keyed by the texture view.
+  function renderMesh3dLit(mesh, img, clear, r, g, b, a) {
+    const res = ensureMesh3dLitRes();
+    if (!res || !wgpuRes) return -6;
+    flushVecBatch();
+    if (!clear && img.dirty) uploadImageGpu(img);
+    const texImg = mesh.textureId > 0 ? images.get(mesh.textureId) : null;
+    let texView;
+    if (texImg && texImg.tex) {
+      if (texImg.dirty) uploadImageGpu(texImg);
+      texView = texImg.view;
+    } else {
+      texView = mesh3dWhiteView();
+    }
+    const uni = new Float32Array(24);
+    for (let row = 0; row < 4; row++) {
+      for (let col = 0; col < 4; col++) {
+        uni[col * 4 + row] = m3dMvp[row * 4 + col];
+      }
+    }
+    uni[16] = m3dLight[0];
+    uni[17] = m3dLight[1];
+    uni[18] = m3dLight[2];
+    uni[19] = m3dLight[3];
+    uni[20] = m3dAmbient;
+    gpuQueue.writeBuffer(res.ubuf, 0, uni);
+    const f = mesh.filter ? 1 : 0;
+    if (!mesh.texBg[f] || mesh.texBgView[f] !== texView) {
+      mesh.texBg[f] = gpuDevice.createBindGroup({
+        layout: res.bgl,
+        entries: [
+          { binding: 0, resource: { buffer: res.ubuf, offset: 0, size: 96 } },
+          { binding: 1, resource: texView },
+          { binding: 2, resource: f ? wgpuRes.samplerLinear : wgpuRes.samplerNearest },
+        ],
+      });
+      mesh.texBgView[f] = texView;
+    }
+    if (!img.depthTex) {
+      img.depthTex = gpuDevice.createTexture({
+        size: [img.w, img.h, 1],
+        format: "depth32float",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      img.depthView = img.depthTex.createView();
+      img.depthValid = false;
+    }
+    const clearDepth = clear || !img.depthValid;
+    const enc = gpuDevice.createCommandEncoder();
+    const pass = enc.beginRenderPass({
+      colorAttachments: [{
+        view: img.view,
+        loadOp: clear ? "clear" : "load",
+        clearValue: { r, g, b, a },
+        storeOp: "store",
+      }],
+      depthStencilAttachment: {
+        view: img.depthView,
+        depthLoadOp: clearDepth ? "clear" : "load",
+        depthClearValue: 1.0,
+        depthStoreOp: "store",
+      },
+    });
+    pass.setPipeline(res.pipe);
+    pass.setBindGroup(0, mesh.texBg[f]);
+    pass.setVertexBuffer(0, mesh.vbuf);
+    pass.setIndexBuffer(mesh.ibuf, "uint32");
+    pass.drawIndexed(mesh.icount, 1, 0, 0, 0);
+    pass.end();
+    gpuQueue.submit([enc.finish()]);
+    img.depthValid = true;
+    img.dirty = false;
+    drawCallCount++;
+    refreshImageRgbaAsync(img);
+    return 0;
   }
 
   // Copy a GPU-rendered image back into its CPU staging (async, like the
@@ -1967,6 +2136,51 @@ struct ErisVOut { @builtin(position) clip: vec4<f32>, @location(0) color: vec3<f
       m3dMvp[row * 4 + 2] = c2;
       m3dMvp[row * 4 + 3] = c3;
     },
+    // ---- 3D Mesh API, slice 2: textured + lit meshes ----
+    // Mirrors the native bridge: lit builder staging (shared index
+    // staging), per-mesh texture/filter state, staged global light.
+    eris_wgpu_mesh3d_begin_lit() {
+      m3dlStageVerts = [];
+      m3dStageIdx = [];
+    },
+    eris_wgpu_mesh3d_vertex_lit(x, y, z, r, g, b, u, v, nx, ny, nz) {
+      m3dlStageVerts.push(x, y, z, r, g, b, u, v, nx, ny, nz);
+    },
+    eris_wgpu_mesh3d_commit_lit() {
+      if (m3dlStageVerts.length === 0 || m3dStageIdx.length === 0) return -2;
+      const id = nextMesh3dId++;
+      const verts = new Float32Array(m3dlStageVerts);
+      const idx = new Uint32Array(m3dStageIdx);
+      const mesh = {
+        id, lit: true, textureId: 0, filter: 1,
+        texBg: [null, null], texBgView: [null, null],
+        vcount: verts.length / 11, icount: idx.length, vbuf: null, ibuf: null,
+      };
+      if (backend === "webgpu" && gpuDevice) {
+        mesh.vbuf = gpuDevice.createBuffer({ size: verts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+        gpuQueue.writeBuffer(mesh.vbuf, 0, verts);
+        mesh.ibuf = gpuDevice.createBuffer({ size: idx.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+        gpuQueue.writeBuffer(mesh.ibuf, 0, idx);
+      }
+      meshes3d.set(id, mesh);
+      return id;
+    },
+    eris_wgpu_mesh3d_set_texture(meshId, imageId) {
+      const mesh = meshes3d.get(meshId);
+      if (mesh) mesh.textureId = imageId > 0 ? imageId : 0;
+    },
+    eris_wgpu_mesh3d_texture(meshId) {
+      const mesh = meshes3d.get(meshId);
+      return mesh ? mesh.textureId | 0 : 0;
+    },
+    eris_wgpu_mesh3d_set_filter(meshId, filterMode) {
+      const mesh = meshes3d.get(meshId);
+      if (mesh) mesh.filter = filterMode === 0 ? 0 : 1;
+    },
+    eris_wgpu_mesh3d_set_light(dx, dy, dz, diffuse, ambient) {
+      m3dLight = [dx, dy, dz, diffuse];
+      m3dAmbient = ambient;
+    },
     eris_wgpu_mesh3d_render(meshId, targetId, clear, r, g, b, a) {
       const mesh = meshes3d.get(meshId);
       const img = images.get(targetId);
@@ -1975,6 +2189,7 @@ struct ErisVOut { @builtin(position) clip: vec4<f32>, @location(0) color: vec3<f
         setLastError("3D mesh rendering is not supported on the software (Canvas2D) backend");
         return -6;
       }
+      if (mesh.lit) return renderMesh3dLit(mesh, img, clear, r, g, b, a);
       const res = ensureMesh3dRes();
       if (!res) return -6;
       flushVecBatch();

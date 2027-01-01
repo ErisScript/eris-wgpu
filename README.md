@@ -15,6 +15,7 @@ Reusable **`wgpu-native` (WebGPU)** 2D GPU rendering library for [ErisScript](ht
 - **Custom WGSL Fragment Shaders** — `newWgpuShader` with validation error scope diagnostics (`wgpuLastError`), `setVec4` (8 uniform slots), up to **4 texture slots** (`tex0..tex3`), `drawRectShader`/`4`, and `drawTrianglesShader`/`4`.
 - **Compute Shaders (v0.5.0)** — Typed GPU storage buffers (`f32`/`u32`) with CPU staging (`set*`/`upload`/`download`/`get*`), WGSL compute kernels via `newComputeShaderF32`/`U32` (`fn eris_compute(id)` over `eris_data0`/`eris_data1`), and synchronous readback — verified numerically on real GPUs up to 100,000-element dispatches.
 - **3D Meshes (v0.6.0, Roadmap #33 slice 1)** — Indexed triangle meshes with per-vertex colors and a per-draw MVP uniform, rendered into any surface with a Depth32Float depth buffer (Less compare — nearer fragments win regardless of draw order), row-major `mat4*` helpers (perspective / rotate / translate / scale), and a per-face-colored cube builder — verified pixel-exactly on a real GPU, including a depth-order proof.
+- **Textured + Lit 3D Meshes (v0.7.0, Roadmap #33 slice 2)** — An extended vertex format (position + color + uv + normal) with a second pipeline: any `Surface` can be bound as a mesh texture (Nearest/Linear), and a staged directional light shades fragments by `texel * vcolor * (ambient + diffuse * max(dot(N, L), 0))` — verified pixel-exactly on a real GPU (four-quadrant texture mapping, perpendicular/back-facing clamps, a 45° dot-product check, lit depth composition).
 - **Batched WGSL Vector SDF & Bitmap Text** — Rounded rectangles, borders, circles, stroked rings, capsule anti-aliased lines, and bitmap text with strict painter Z-order flushing.
 - **Safe ErisScript API** — Consumers never need `unsafe` blocks or direct C header bindings.
 
@@ -255,6 +256,11 @@ WGSL column-major uniform layout.
 | `mat4Perspective(fovY, aspect, near, far)` | Right-handed projection for WebGPU clip space (NDC depth 0..1) |
 | `mat4TransformPoint(m, x, y, z): float64[]` | CPU-side transform with perspective divide (returns NDC) |
 | `wgpuMesh3dBegin / Vertex / Index / Commit / Destroy / IndexCount / SetMvp / Render` | Low-level bridge functions |
+| `LitMesh3DBuilder().vertex(x, y, z, r, g, b, u, v, nx, ny, nz).triangle(a, b, c).build(): Mesh3D` | Stage textured + lit vertices (position + color + uv + normal) and indices, then commit to GPU buffers |
+| `mesh.setTexture(texture: Surface): void` / `mesh.clearTexture(): void` / `mesh.textureId(): int` | Bind any `Surface` as the mesh texture (none = white fallback); sampled with the vertex uvs |
+| `mesh.setTextureFilter(WGPU_FILTER_NEAREST / WGPU_FILTER_LINEAR): void` | Texture sampling filter (default Linear) |
+| `wgpuMesh3dSetLight(dx, dy, dz, diffuse, ambient): void` | Stage the directional light for subsequent lit renders: `(dx, dy, dz)` = direction TO the light in model space; shade = `ambient + diffuse * max(dot(N, L), 0)` (defaults: dir (0,0,1), diffuse 1, ambient 0) |
+| `newCubeMesh3DLit(halfSize, faceColors): Mesh3D` | Lit cube: same geometry/colors as `newCubeMesh3D`, plus outward face normals and uvs in corner order (a bound texture appears in Surface pixel orientation on the +Z face) |
 
 ```ers
 const cube = newCubeMesh3D(1.0, [
@@ -268,8 +274,11 @@ const mvp = mat4Multiply(
 cube.renderTo(surface, mvp, true, 0.1, 0.1, 0.1, 1.0);
 ```
 
-Slice 1 scope: fixed standard shader (vertex colors), no textures,
-lighting, or glTF yet — those are the follow-up slices of Roadmap #33.
+Slice 1 scope: fixed standard shader (vertex colors). Slice 2 (v0.7.0)
+adds textures and directional lighting through the lit vertex format
+above; normals are used in model space (no normal matrix yet). glTF
+loading, PBR materials, and shadow maps remain follow-up slices of
+Roadmap #33.
 
 ### Window & Swapchain / ウィンドウ・入力イベント
 
@@ -320,6 +329,18 @@ eris build tests/test_mesh3d.ers --release \
 LD_LIBRARY_PATH="prebuilt/linux-x86_64" /tmp/test_mesh3d
 ```
 
+Textured + lit 3D mesh tests (GPU required; pixel-verified texture
+mapping and directional-light shading):
+
+```bash
+eris build tests/test_mesh3d_textured.ers --release \
+  -I native -I native/vendor \
+  -L prebuilt/linux-x86_64 \
+  --link eris_wgpu --link wgpu_native \
+  -o /tmp/test_mesh3d_textured
+LD_LIBRARY_PATH="prebuilt/linux-x86_64" /tmp/test_mesh3d_textured
+```
+
 <details>
 <summary>Optional: Rebuilding the C bridge from source</summary>
 
@@ -337,11 +358,11 @@ On Windows PowerShell:
 
 ## Web Support (WebAssembly + WebGPU / Canvas2D Fallback)
 
-`eris-wgpu` v0.4.0 runs directly in web browsers with zero code changes in callers. [`web/eris_wgpu_web.js`](web/eris_wgpu_web.js) implements all 72 `eris_wgpu_*` C FFI symbols in JavaScript using **browser WebGPU (`navigator.gpu`)** with the exact same WGSL shaders and 13 blend modes as native, and automatically falls back to a **Canvas2D / RGBA software rasterizer** when WebGPU is unavailable (older browsers or Node.js).
+`eris-wgpu` v0.4.0 runs directly in web browsers with zero code changes in callers. [`web/eris_wgpu_web.js`](web/eris_wgpu_web.js) implements all 80 `eris_wgpu_*` C FFI symbols in JavaScript using **browser WebGPU (`navigator.gpu`)** with the exact same WGSL shaders and 13 blend modes as native, and automatically falls back to a **Canvas2D / RGBA software rasterizer** when WebGPU is unavailable (older browsers or Node.js).
 
 Compute shaders (v0.5.0) run on the WebGPU backend; on the software backend compute creation fails with an explicit error (no WGSL engine). One Web difference: WebGPU buffer readback is asynchronous, so `ComputeBuffer.download()` starts the readback and staging reflects the results once the map resolves, whereas native blocks until the data is back.
 
-3D meshes (v0.6.0) likewise run on the WebGPU backend (real depth-tested render pipelines); on the software backend `Mesh3D.renderTo` fails with an explicit error (no 3D rasterizer). The target image's CPU staging is refreshed asynchronously after a render, the same readback difference as compute.
+3D meshes (v0.6.0) likewise run on the WebGPU backend (real depth-tested render pipelines); on the software backend `Mesh3D.renderTo` fails with an explicit error (no 3D rasterizer). The target image's CPU staging is refreshed asynchronously after a render, the same readback difference as compute. Textured + lit meshes (v0.7.0) share the same WebGPU-only rule and the same staged-light semantics.
 
 ```bash
 # Build examples/web_demo.ers -> web/demo.wasm

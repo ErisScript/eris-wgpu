@@ -74,9 +74,16 @@ import {
   eris_wgpu_mesh3d_index_count,
   eris_wgpu_mesh3d_set_mvp_row,
   eris_wgpu_mesh3d_render,
+  eris_wgpu_mesh3d_begin_lit,
+  eris_wgpu_mesh3d_vertex_lit,
+  eris_wgpu_mesh3d_commit_lit,
+  eris_wgpu_mesh3d_set_texture,
+  eris_wgpu_mesh3d_texture,
+  eris_wgpu_mesh3d_set_filter,
+  eris_wgpu_mesh3d_set_light,
 } from "c:eris_wgpu.h";
 
-export const ERIS_WGPU_VERSION: string = "0.6.0";
+export const ERIS_WGPU_VERSION: string = "0.7.0";
 
 // All 13 Ebiten-compatible Porter-Duff / blend modes
 export const WGPU_BLEND_SOURCE_OVER: int = 0;
@@ -812,6 +819,74 @@ export function wgpuMesh3dRender(meshId: int, targetId: int, mvp: float64[], cle
   }
 }
 
+// --- 3D Meshes, slice 2: textured + lit meshes ---
+// Extended vertex format (position + color + uv + normal) rendered by
+// the lit pipeline: out = texel * vcolor * (ambient + diffuse *
+// max(dot(N, L), 0)). The texture is any Surface (none = white); the
+// light is staged globally and applies to subsequent lit renders.
+
+export function wgpuMesh3dBeginLit(): void {
+  wgpuInit();
+  unsafe {
+    eris_wgpu_mesh3d_begin_lit();
+  }
+}
+
+export function wgpuMesh3dVertexLit(x: float64, y: float64, z: float64, r: float64, g: float64, b: float64, u: float64, v: float64, nx: float64, ny: float64, nz: float64): void {
+  if (!gInitialized) { return; }
+  unsafe {
+    eris_wgpu_mesh3d_vertex_lit(x, y, z, r, g, b, u, v, nx, ny, nz);
+  }
+}
+
+export function wgpuMesh3dCommitLit(): int {
+  wgpuInit();
+  let id = -1;
+  unsafe {
+    id = eris_wgpu_mesh3d_commit_lit() + 0;
+  }
+  if (id <= 0) {
+    const detail = wgpuLastError();
+    if (detail.length > 0) {
+      throw new Error(`eris_wgpu_mesh3d_commit_lit failed with code ${id}: ${detail}`);
+    }
+    throw new Error(`eris_wgpu_mesh3d_commit_lit failed with code ${id}`);
+  }
+  return id;
+}
+
+export function wgpuMesh3dSetTexture(meshId: int, imageId: int): void {
+  if (meshId <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_mesh3d_set_texture(meshId, imageId);
+  }
+}
+
+export function wgpuMesh3dTexture(meshId: int): int {
+  if (meshId <= 0 || !gInitialized) { return 0; }
+  unsafe {
+    return eris_wgpu_mesh3d_texture(meshId) + 0;
+  }
+}
+
+export function wgpuMesh3dSetFilter(meshId: int, filterMode: int): void {
+  if (meshId <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_mesh3d_set_filter(meshId, filterMode);
+  }
+}
+
+// Stage the directional light for subsequent lit renders: (dx, dy, dz)
+// is the direction TO the light in model space, diffuse scales the
+// dot(N, L) term, ambient is the constant floor. Defaults: dir
+// (0, 0, 1), diffuse 1, ambient 0.
+export function wgpuMesh3dSetLight(dx: float64, dy: float64, dz: float64, diffuse: float64, ambient: float64): void {
+  if (!gInitialized) { return; }
+  unsafe {
+    eris_wgpu_mesh3d_set_light(dx, dy, dz, diffuse, ambient);
+  }
+}
+
 // Row-major 4x4 helpers. Multiplication composes like function
 // application: mat4Multiply(a, b) applies b first, then a.
 export function mat4Identity(): float64[] {
@@ -929,6 +1004,31 @@ export class Mesh3D {
     wgpuMesh3dRender(this.id, target.id, mvp, clear, r, g, b, a);
   }
 
+  // Bind a Surface as this mesh's texture (lit meshes only; sampled
+  // with the vertex uvs at render time). The surface's current pixels
+  // are uploaded on the next render if they changed.
+  setTexture(texture: Surface): void {
+    if (this.disposed) { return; }
+    wgpuMesh3dSetTexture(this.id, texture.id);
+  }
+
+  clearTexture(): void {
+    if (this.disposed) { return; }
+    wgpuMesh3dSetTexture(this.id, 0);
+  }
+
+  textureId(): int {
+    if (this.disposed) { return 0; }
+    return wgpuMesh3dTexture(this.id);
+  }
+
+  // Sampling filter for the bound texture: WGPU_FILTER_NEAREST (0)
+  // or WGPU_FILTER_LINEAR (1, the default).
+  setTextureFilter(filterMode: int): void {
+    if (this.disposed) { return; }
+    wgpuMesh3dSetFilter(this.id, filterMode);
+  }
+
   dispose(): void {
     if (this.disposed) { return; }
     wgpuMesh3dDestroy(this.id);
@@ -998,6 +1098,97 @@ export function newCubeMesh3D(halfSize: float64, faceColors: float64[]): Mesh3D 
     for (let v = 0; v < 4; v++) {
       const o = (base + v) * 3;
       b.vertex(faces[o], faces[o + 1], faces[o + 2], cr, cg, cb);
+    }
+    b.triangle(base, base + 1, base + 2);
+    b.triangle(base, base + 2, base + 3);
+  }
+  return b.build();
+}
+
+// Builder for textured + lit meshes (slice 2): each vertex carries a
+// uv and a (non-zero) normal in addition to position and color.
+// Indices are staged through the shared index calls, like the plain
+// builder. Normals are used in model space (no normal matrix yet).
+export class LitMesh3DBuilder {
+  vertexCount: int = 0;
+  indexTotal: int = 0;
+
+  constructor() {
+    wgpuMesh3dBeginLit();
+  }
+
+  vertex(x: float64, y: float64, z: float64, r: float64, g: float64, b: float64, u: float64, v: float64, nx: float64, ny: float64, nz: float64): LitMesh3DBuilder {
+    wgpuMesh3dVertexLit(x, y, z, r, g, b, u, v, nx, ny, nz);
+    this.vertexCount = this.vertexCount + 1;
+    return this;
+  }
+
+  index(i: int): LitMesh3DBuilder {
+    wgpuMesh3dIndex(i);
+    this.indexTotal = this.indexTotal + 1;
+    return this;
+  }
+
+  triangle(a: int, b: int, c: int): LitMesh3DBuilder {
+    this.index(a);
+    this.index(b);
+    this.index(c);
+    return this;
+  }
+
+  build(): Mesh3D {
+    const id = wgpuMesh3dCommitLit();
+    return new Mesh3D(id, wgpuMesh3dIndexCount(id));
+  }
+}
+
+// Axis-aligned lit cube centered at the origin: same geometry and
+// per-face colors as newCubeMesh3D, plus outward face normals and uvs
+// following the corner order (corner 0..3 get uv (0,1), (1,1), (1,0),
+// (0,0)), so a bound texture appears in Surface pixel orientation
+// (setPixel row 0 at the top) on the +Z face.
+export function newCubeMesh3DLit(halfSize: float64, faceColors: float64[]): Mesh3D {
+  const h = halfSize;
+  const faces: float64[] = [
+    // +X
+    h, -h, h, h, h, h, h, h, -h, h, -h, -h,
+    // -X
+    0.0 - h, -h, -h, 0.0 - h, h, -h, 0.0 - h, h, h, 0.0 - h, -h, h,
+    // +Y
+    -h, h, h, h, h, h, h, h, -h, -h, h, -h,
+    // -Y
+    -h, 0.0 - h, -h, h, 0.0 - h, -h, h, 0.0 - h, h, -h, 0.0 - h, h,
+    // +Z
+    -h, -h, h, h, -h, h, h, h, h, -h, h, h,
+    // -Z
+    h, -h, 0.0 - h, -h, -h, 0.0 - h, -h, h, 0.0 - h, h, h, 0.0 - h,
+  ];
+  const normals: float64[] = [
+    1.0, 0.0, 0.0,
+    0.0 - 1.0, 0.0, 0.0,
+    0.0, 1.0, 0.0,
+    0.0, 0.0 - 1.0, 0.0,
+    0.0, 0.0, 1.0,
+    0.0, 0.0, 0.0 - 1.0,
+  ];
+  const uvs: float64[] = [
+    0.0, 1.0,
+    1.0, 1.0,
+    1.0, 0.0,
+    0.0, 0.0,
+  ];
+  const b = new LitMesh3DBuilder();
+  for (let f = 0; f < 6; f++) {
+    const cr = faceColors[f * 3];
+    const cg = faceColors[f * 3 + 1];
+    const cb = faceColors[f * 3 + 2];
+    const nx = normals[f * 3];
+    const ny = normals[f * 3 + 1];
+    const nz = normals[f * 3 + 2];
+    const base = f * 4;
+    for (let v = 0; v < 4; v++) {
+      const o = (base + v) * 3;
+      b.vertex(faces[o], faces[o + 1], faces[o + 2], cr, cg, cb, uvs[v * 2], uvs[v * 2 + 1], nx, ny, nz);
     }
     b.triangle(base, base + 1, base + 2);
     b.triangle(base, base + 2, base + 3);

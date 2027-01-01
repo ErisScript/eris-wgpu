@@ -1,0 +1,219 @@
+// Tests for the eris-wgpu 3D Mesh API slice 2 (Roadmap #33):
+// textured + lit meshes, verified pixel-exactly on the real GPU.
+// - Texture proof: a 4x4 four-quadrant checker texture appears in
+//   Surface pixel orientation (setPixel row 0 at the top) through the
+//   uv mapping, with both the Linear and Nearest samplers.
+// - Lighting proof: a white-textured quad under a staged directional
+//   light follows shade = ambient + diffuse * max(dot(N, L), 0),
+//   including the perpendicular / back-facing clamp and a 45-degree
+//   direction (proves the dot product is really computed).
+// - Untextured lit meshes fall back to a white texture (vertex color
+//   only), and the lit pipeline depth-tests like the unlit one.
+
+import {
+  ERIS_WGPU_VERSION,
+  WGPU_FILTER_NEAREST,
+  wgpuInit,
+  wgpuShutdown,
+  wgpuAdapterInfo,
+  wgpuMesh3dSetLight,
+  newSurface,
+  Surface,
+  Mesh3D,
+  LitMesh3DBuilder,
+  newCubeMesh3DLit,
+  mat4Multiply,
+  mat4Translate,
+  mat4Perspective,
+} from "../src/lib.ers";
+
+let passed: int = 0;
+
+function assertTrue(cond: bool, msg: string): void {
+  if (!cond) {
+    throw new Error(`ASSERT FAIL: ${msg}`);
+  }
+  passed = passed + 1;
+}
+
+function pxAt(px: uint8[], w: int, x: int, y: int): [int, int, int, int] {
+  const idx = (y * w + x) * 4;
+  return [px[idx] + 0, px[idx + 1] + 0, px[idx + 2] + 0, px[idx + 3] + 0];
+}
+
+function assertPixel(px: uint8[], w: int, x: int, y: int, r: int, g: int, b: int, msg: string): void {
+  const [pr, pg, pb, _pa] = pxAt(px, w, x, y);
+  if (pr !== r || pg !== g || pb !== b) {
+    throw new Error(`ASSERT FAIL: ${msg} at (${x},${y}) got (${pr},${pg},${pb}), expected (${r},${g},${b})`);
+  }
+  passed = passed + 1;
+}
+
+function assertPixelNear(px: uint8[], w: int, x: int, y: int, r: int, g: int, b: int, tol: int, msg: string): void {
+  const [pr, pg, pb, _pa] = pxAt(px, w, x, y);
+  if (Math.abs(pr - r) > tol || Math.abs(pg - g) > tol || Math.abs(pb - b) > tol) {
+    throw new Error(`ASSERT FAIL: ${msg} at (${x},${y}) got (${pr},${pg},${pb}), expected (${r},${g},${b}) +/- ${tol}`);
+  }
+  passed = passed + 1;
+}
+
+// Lit quad in the XY plane (normal +Z), corners in the cube +Z face
+// order with uvs following it: uv (0,0) is the top-left texel in
+// Surface pixel orientation.
+function litQuad(half: float64, z: float64, r: float64, g: float64, b: float64): Mesh3D {
+  const bd = new LitMesh3DBuilder();
+  const h = half;
+  bd.vertex(0.0 - h, 0.0 - h, z, r, g, b, 0.0, 1.0, 0.0, 0.0, 1.0);
+  bd.vertex(h, 0.0 - h, z, r, g, b, 1.0, 1.0, 0.0, 0.0, 1.0);
+  bd.vertex(h, h, z, r, g, b, 1.0, 0.0, 0.0, 0.0, 1.0);
+  bd.vertex(0.0 - h, h, z, r, g, b, 0.0, 0.0, 0.0, 0.0, 1.0);
+  bd.triangle(0, 1, 2);
+  bd.triangle(0, 2, 3);
+  return bd.build();
+}
+
+function checkerTexture(): Surface {
+  const tex = newSurface(4, 4);
+  for (let y = 0; y < 4; y++) {
+    for (let x = 0; x < 4; x++) {
+      if (y < 2 && x < 2) {
+        tex.setPixel(x, y, 255, 0, 0, 255);
+      } else if (y < 2) {
+        tex.setPixel(x, y, 0, 255, 0, 255);
+      } else if (x < 2) {
+        tex.setPixel(x, y, 0, 0, 255, 255);
+      } else {
+        tex.setPixel(x, y, 255, 255, 255, 255);
+      }
+    }
+  }
+  tex.upload();
+  return tex;
+}
+
+function whiteTexture(): Surface {
+  const tex = newSurface(2, 2);
+  for (let y = 0; y < 2; y++) {
+    for (let x = 0; x < 2; x++) {
+      tex.setPixel(x, y, 255, 255, 255, 255);
+    }
+  }
+  tex.upload();
+  return tex;
+}
+
+console.log(`eris-wgpu mesh3d textured test (lib v${ERIS_WGPU_VERSION})`);
+wgpuInit();
+console.log(`adapter: ${wgpuAdapterInfo()}`);
+
+const proj = mat4Perspective(Math.PI / 3.0, 1.0, 0.1, 100.0);
+const checker = checkerTexture();
+const white = whiteTexture();
+
+// --- Default light: dir (0,0,1), diffuse 1, ambient 0 -----------------
+const quad = litQuad(1.0, -2.0, 1.0, 1.0, 1.0);
+assertTrue(quad.indexCount === 6, `lit quad index count (got ${quad.indexCount})`);
+assertTrue(quad.textureId() === 0, `no texture bound initially (got ${quad.textureId()})`);
+quad.setTexture(white);
+assertTrue(quad.textureId() === white.id, `texture id bound (got ${quad.textureId()}, want ${white.id})`);
+
+const img0 = newSurface(128, 128);
+quad.renderTo(img0, proj, true, 0.0, 0.0, 0.0, 1.0);
+const px0 = img0.readRgba();
+assertPixel(px0, 128, 64, 64, 255, 255, 255, "default light: facing white quad is fully bright");
+
+// --- Texture mapping ---------------------------------------------------
+quad.setTexture(checker);
+const img1 = newSurface(128, 128);
+quad.renderTo(img1, proj, true, 0.0, 0.0, 0.0, 1.0);
+const px1 = img1.readRgba();
+assertPixel(px1, 128, 32, 32, 255, 0, 0, "texture TL quadrant is red");
+assertPixel(px1, 128, 96, 32, 0, 255, 0, "texture TR quadrant is green");
+assertPixel(px1, 128, 32, 96, 0, 0, 255, "texture BL quadrant is blue");
+assertPixel(px1, 128, 96, 96, 255, 255, 255, "texture BR quadrant is white");
+
+quad.setTextureFilter(WGPU_FILTER_NEAREST);
+const img2 = newSurface(128, 128);
+quad.renderTo(img2, proj, true, 0.0, 0.0, 0.0, 1.0);
+const px2 = img2.readRgba();
+assertPixel(px2, 128, 32, 32, 255, 0, 0, "nearest filter: TL quadrant is red");
+assertPixel(px2, 128, 96, 96, 255, 255, 255, "nearest filter: BR quadrant is white");
+
+// --- Directional lighting ----------------------------------------------
+quad.setTexture(white);
+const imgL = newSurface(128, 128);
+
+wgpuMesh3dSetLight(0.0, 0.0, 1.0, 0.5, 0.25);
+quad.renderTo(imgL, proj, true, 0.0, 0.0, 0.0, 1.0);
+assertPixelNear(imgL.readRgba(), 128, 64, 64, 191, 191, 191, 3, "shade 0.25 + 0.5*1 = 0.75");
+
+wgpuMesh3dSetLight(1.0, 0.0, 0.0, 1.0, 0.25);
+quad.renderTo(imgL, proj, true, 0.0, 0.0, 0.0, 1.0);
+assertPixelNear(imgL.readRgba(), 128, 64, 64, 64, 64, 64, 3, "perpendicular light: ambient only");
+
+wgpuMesh3dSetLight(0.0, 0.0, -1.0, 1.0, 0.25);
+quad.renderTo(imgL, proj, true, 0.0, 0.0, 0.0, 1.0);
+assertPixelNear(imgL.readRgba(), 128, 64, 64, 64, 64, 64, 3, "back-facing light: dot clamped to 0");
+
+wgpuMesh3dSetLight(0.0, 0.7071067811865476, 0.7071067811865476, 1.0, 0.0);
+quad.renderTo(imgL, proj, true, 0.0, 0.0, 0.0, 1.0);
+assertPixelNear(imgL.readRgba(), 128, 64, 64, 180, 180, 180, 4, "45-degree light: shade = dot = 0.7071");
+
+// --- Untextured fallback ------------------------------------------------
+const greenQuad = litQuad(1.0, -2.0, 0.0, 1.0, 0.0);
+wgpuMesh3dSetLight(0.0, 0.0, 1.0, 1.0, 0.0);
+const img3 = newSurface(128, 128);
+greenQuad.renderTo(img3, proj, true, 0.0, 0.0, 0.0, 1.0);
+assertPixel(img3.readRgba(), 128, 64, 64, 0, 255, 0, "untextured lit quad renders its vertex color");
+
+// --- Lit depth composition ----------------------------------------------
+const farLit = litQuad(1.2, -3.0, 1.0, 0.0, 0.0);
+const nearLit = litQuad(0.6, -2.0, 0.0, 1.0, 0.0);
+farLit.setTexture(white);
+nearLit.setTexture(white);
+const imgD1 = newSurface(128, 128);
+farLit.renderTo(imgD1, proj, true, 0.0, 0.0, 0.0, 1.0);
+nearLit.renderTo(imgD1, proj, false, 0.0, 0.0, 0.0, 1.0);
+const pxD1 = imgD1.readRgba();
+assertPixel(pxD1, 128, 64, 64, 0, 255, 0, "lit depth: near quad wins at center");
+assertPixel(pxD1, 128, 104, 64, 255, 0, 0, "lit depth: far quad visible off-center");
+const imgD2 = newSurface(128, 128);
+nearLit.renderTo(imgD2, proj, true, 0.0, 0.0, 0.0, 1.0);
+farLit.renderTo(imgD2, proj, false, 0.0, 0.0, 0.0, 1.0);
+assertPixel(imgD2.readRgba(), 128, 64, 64, 0, 255, 0, "lit depth: reverse order still near at center");
+
+// --- Lit cube -------------------------------------------------------------
+const cube = newCubeMesh3DLit(1.0, [
+  1.0, 1.0, 1.0,
+  1.0, 1.0, 1.0,
+  1.0, 1.0, 1.0,
+  1.0, 1.0, 1.0,
+  1.0, 1.0, 1.0,
+  1.0, 1.0, 1.0,
+]);
+assertTrue(cube.indexCount === 36, `lit cube index count (got ${cube.indexCount})`);
+cube.setTexture(checker);
+const view = mat4Translate(0.0, 0.0, -4.0);
+const imgC = newSurface(128, 128);
+cube.renderTo(imgC, mat4Multiply(proj, view), true, 0.0, 0.0, 0.0, 1.0);
+const pxC = imgC.readRgba();
+assertPixel(pxC, 128, 40, 40, 255, 0, 0, "lit cube +Z face: TL of the texture is red");
+assertPixel(pxC, 128, 88, 88, 255, 255, 255, "lit cube +Z face: BR of the texture is white");
+
+quad.dispose();
+greenQuad.dispose();
+farLit.dispose();
+nearLit.dispose();
+cube.dispose();
+checker.dispose();
+white.dispose();
+img0.dispose();
+img1.dispose();
+img2.dispose();
+imgL.dispose();
+img3.dispose();
+imgD1.dispose();
+imgD2.dispose();
+imgC.dispose();
+wgpuShutdown();
+console.log(`ALL OK (${passed} assertions)`);
