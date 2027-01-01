@@ -283,6 +283,7 @@ int32_t eris_wgpu_surface_attach_metal_layer(void *metal_layer, int32_t width, i
  * through the ErisScript runtime bridge; this entry point is for hosts with
  * a custom glue that already holds the ANativeWindow. */
 int32_t eris_wgpu_surface_attach_android_window(void *native_window, int32_t width, int32_t height);
+void eris_wgpu_android_on_term_window(void);
 #endif
 
 #ifdef __cplusplus
