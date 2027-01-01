@@ -99,15 +99,15 @@ jobs:
         run: |
           chmod +x native/build-android.sh
           bash native/build-android.sh
-          ls -l prebuilt/android-arm64-v8a/ prebuilt/android-x86_64/
+          ls -l prebuilt/android/arm64-v8a/ prebuilt/android/x86_64/
 
       - name: Upload Android prebuilt archives
         uses: actions/upload-artifact@v4
         with:
           name: prebuilt-android
           path: |
-            prebuilt/android-arm64-v8a/liberis_wgpu.a
-            prebuilt/android-x86_64/liberis_wgpu.a
+            prebuilt/android/arm64-v8a/liberis_wgpu.a
+            prebuilt/android/x86_64/liberis_wgpu.a
 
   build-native-windows:
     runs-on: windows-latest

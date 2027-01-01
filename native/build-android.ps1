@@ -1,7 +1,7 @@
 # build-android.ps1 - Build the eris-wgpu native bridge for Android (both
 # ABIs) on a Windows host and stage the pinned static wgpu-native next to
-# it: prebuilt\android-arm64-v8a\{liberis_wgpu.a, libwgpu_native.a} and
-# prebuilt\android-x86_64\{liberis_wgpu.a, libwgpu_native.a}.
+# it: prebuilt\android\arm64-v8a\{liberis_wgpu.a, libwgpu_native.a} and
+# prebuilt\android\x86_64\{liberis_wgpu.a, libwgpu_native.a}.
 # libwgpu_native.a is ~54 MB and intentionally NOT committed (see
 # .gitignore); liberis_wgpu.a is committed like the desktop prebuilts.
 # wgpu-native must be linked STATICALLY into Android apps: the APK only
@@ -44,8 +44,8 @@ $dl = Join-Path $Root "native\build\android"
 New-Item -ItemType Directory -Force $dl | Out-Null
 
 $abis = @(
-    @{ Dir = "android-arm64-v8a"; Triple = "aarch64-linux-android24"; ZipArch = "aarch64" },
-    @{ Dir = "android-x86_64";    Triple = "x86_64-linux-android24";  ZipArch = "x86_64" }
+    @{ Dir = "android\arm64-v8a"; Triple = "aarch64-linux-android24"; ZipArch = "aarch64" },
+    @{ Dir = "android\x86_64";    Triple = "x86_64-linux-android24";  ZipArch = "x86_64" }
 )
 foreach ($a in $abis) {
     $dest = Join-Path $Root ("prebuilt\" + $a.Dir)

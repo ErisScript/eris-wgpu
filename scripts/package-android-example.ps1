@@ -83,8 +83,8 @@ $aapt2 = Join-Path $bt "aapt2.exe"
 Step "build-tools: $bt"
 
 # --- Stage per-ABI native libraries ------------------------------------------
-$armDir = Join-Path $root "prebuilt\android-arm64-v8a"
-$x64Dir = Join-Path $root "prebuilt\android-x86_64"
+$armDir = Join-Path $root "prebuilt\android\arm64-v8a"
+$x64Dir = Join-Path $root "prebuilt\android\x86_64"
 foreach ($d in @($armDir, $x64Dir)) {
   if (-not (Test-Path (Join-Path $d "liberis_wgpu.a")) -or -not (Test-Path (Join-Path $d "libwgpu_native.a"))) {
     Step "building Android native libraries (native\build-android.ps1)"
@@ -95,15 +95,23 @@ foreach ($d in @($armDir, $x64Dir)) {
 }
 
 # --- Build the APK -------------------------------------------------------------
-# Both per-ABI -L dirs are passed: the linker searches them in order and
-# skips archives built for the other ABI, so each ABI's link picks its own
-# liberis_wgpu.a / libwgpu_native.a (verified per-ABI below via ELF machine).
+# A single -L parent is passed and the libraries live in per-ABI subdirs
+# (prebuilt\android\<abi>\lib*.a). NOTE: passing both ABI dirs as separate
+# -L entries does NOT work - lld (the NDK linker) hard-errors on the
+# wrong-ABI archive instead of skipping it (measured 2027-01-01:
+# "liberis_wgpu.a(...) is incompatible with elf_x86_64"). The packaging
+# pipeline therefore resolves a -L dir to its <abi> subdirectory when one
+# exists (the same layout the pipeline already uses for its own runtime
+# prebuilt, lib/android/<abi>/liberis_rt_self.a); that resolution is a
+# small erisscript-side change proposed alongside this feature - see the
+# PR description / erisscript#57.
+$prebuiltAndroid = Join-Path $root "prebuilt\android"
 New-Item -ItemType Directory -Force (Split-Path -Parent $Out) | Out-Null
 Step "building APK -> $Out"
 & $Eris build "examples\android_window.ers" --target android-apk --release `
   --app-id "app.eris.wgpu.demo" --app-name "eris-wgpu Demo" `
   "-I$(Join-Path $root 'native')" "-I$(Join-Path $root 'native\vendor')" `
-  "-L$armDir" "-L$x64Dir" `
+  "-L$prebuiltAndroid" `
   --link eris_wgpu --link wgpu_native `
   -o $Out
 if ($LASTEXITCODE -ne 0) { Fail "eris build --target android-apk failed" }

@@ -1,6 +1,6 @@
 native/build/
 build/
-prebuilt/android-*/libwgpu_native.a
+prebuilt/android/*/libwgpu_native.a
 *.o
 *.a
 *.so

@@ -27,21 +27,27 @@ APKSIGNER="$BT/apksigner"
 AAPT2="$BT/aapt2"
 echo "== sdk: $SDK (build-tools: $BT)"
 
-ARM_DIR="$ROOT/prebuilt/android-arm64-v8a"
-X64_DIR="$ROOT/prebuilt/android-x86_64"
+ARM_DIR="$ROOT/prebuilt/android/arm64-v8a"
+X64_DIR="$ROOT/prebuilt/android/x86_64"
 if [ ! -f "$ARM_DIR/liberis_wgpu.a" ] || [ ! -f "$ARM_DIR/libwgpu_native.a" ] || \
    [ ! -f "$X64_DIR/liberis_wgpu.a" ] || [ ! -f "$X64_DIR/libwgpu_native.a" ]; then
     echo "== building Android native libraries (native/build-android.sh)"
     bash "$ROOT/native/build-android.sh"
 fi
 
+# A single -L parent is passed; the libraries live in per-ABI subdirs
+# (prebuilt/android/<abi>/lib*.a). Passing both ABI dirs as separate -L
+# entries does NOT work: lld hard-errors on the wrong-ABI archive instead
+# of skipping it (measured 2027-01-01). The packaging pipeline resolves a
+# -L dir to its <abi> subdirectory when one exists (proposed erisscript
+# change; see the PR description / erisscript#57).
 OUT="${2:-$ROOT/build/android/eris-wgpu-android-demo.apk}"
 mkdir -p "$(dirname "$OUT")"
 echo "== building APK -> $OUT"
 "$ERIS" build "examples/android_window.ers" --target android-apk --release \
     --app-id "app.eris.wgpu.demo" --app-name "eris-wgpu Demo" \
     -I "$ROOT/native" -I "$ROOT/native/vendor" \
-    -L "$ARM_DIR" -L "$X64_DIR" \
+    -L "$ROOT/prebuilt/android" \
     --link eris_wgpu --link wgpu_native \
     -o "$OUT"
 ls -l "$OUT"

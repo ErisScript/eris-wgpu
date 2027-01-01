@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build the eris-wgpu native bridge for Android (both ABIs) and stage the
 # pinned static wgpu-native next to it:
-#   prebuilt/android-arm64-v8a/liberis_wgpu.a  + libwgpu_native.a
-#   prebuilt/android-x86_64/liberis_wgpu.a     + libwgpu_native.a
+#   prebuilt/android/arm64-v8a/liberis_wgpu.a  + libwgpu_native.a
+#   prebuilt/android/x86_64/liberis_wgpu.a     + libwgpu_native.a
 # libwgpu_native.a is ~54 MB and intentionally NOT committed (see
 # .gitignore); liberis_wgpu.a is committed like the desktop prebuilts.
 # wgpu-native must be linked STATICALLY into Android apps: the APK only
@@ -66,6 +66,6 @@ build_abi() {
     echo "Built $dest/liberis_wgpu.a (+ staged libwgpu_native.a)"
 }
 
-build_abi "android-arm64-v8a" "aarch64-linux-android24" "aarch64"
-build_abi "android-x86_64"    "x86_64-linux-android24"  "x86_64"
+build_abi "android/arm64-v8a" "aarch64-linux-android24" "aarch64"
+build_abi "android/x86_64"    "x86_64-linux-android24"  "x86_64"
 echo "Android prebuilts ready (wgpu-native $WGPU_TAG, static)."
