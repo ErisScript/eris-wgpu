@@ -1,0 +1,87 @@
+// examples/android_window.ers — minimal windowed eris-wgpu app (v0.8.0).
+//
+// This file intentionally uses ONLY the cross-platform window API
+// (wgpuWindowOpen / wgpuWindowPoll / wgpuWindowPresent) — the exact same
+// code opens a desktop window on Linux/Windows/macOS and presents on
+// Android, where the Activity owns the OS window and eris-wgpu attaches
+// its swapchain to the ANativeWindow behind the scenes. There is no
+// Android-specific code here; that is the point of the demo.
+//
+// Desktop:  eris run examples/android_window.ers        (or eris build)
+// Android:  scripts/package-android-example.ps1 (or .sh) packages this
+//           file unchanged into a signed APK via
+//           `eris build --target android-apk` (ErisScript mobile
+//           packaging, erisscript#89).
+//
+// The frame texture is recreated whenever a resize event arrives, so the
+// demo follows orientation/size changes on Android and window resizes on
+// desktop alike. The loop ends when wgpuWindowPoll reports the window
+// closed (desktop close button / Android activity finish), with a frame
+// cap as a safety net for headless runs.
+
+import {
+  WGPU_EVENT_RESIZE,
+  wgpuInit,
+  wgpuAdapterInfo,
+  wgpuShutdown,
+  wgpuWindowOpen,
+  wgpuWindowClose,
+  wgpuWindowPoll,
+  wgpuWindowEventCount,
+  wgpuWindowEventType,
+  wgpuWindowEventA,
+  wgpuWindowEventB,
+  wgpuWindowWidth,
+  wgpuWindowHeight,
+  wgpuWindowPresent,
+  wgpuTextureCreate,
+  wgpuTextureDestroy,
+  wgpuTextureClear,
+  wgpuDrawCircle,
+  wgpuDrawText,
+  wgpuFlush,
+} from "../src/lib.ers";
+
+wgpuInit();
+console.log(`adapter: ${wgpuAdapterInfo()}`);
+
+if (!wgpuWindowOpen("eris-wgpu Android Window Demo", 800, 480, true)) {
+  console.log("window open failed");
+  wgpuShutdown();
+} else {
+  let tex = wgpuTextureCreate(800, 480);
+  let frames = 0;
+  const maxFrames = 3600; // safety net; the normal exit is the window closing
+  while (frames < maxFrames && wgpuWindowPoll()) {
+    const evCount = wgpuWindowEventCount();
+    for (let i = 0; i < evCount; i++) {
+      if (wgpuWindowEventType(i) === WGPU_EVENT_RESIZE) {
+        const nw = wgpuWindowEventA(i);
+        const nh = wgpuWindowEventB(i);
+        if (nw > 0 && nh > 0) {
+          wgpuTextureDestroy(tex);
+          tex = wgpuTextureCreate(nw, nh);
+        }
+      }
+    }
+    const w = wgpuWindowWidth();
+    const h = wgpuWindowHeight();
+    if (tex > 0 && w > 0 && h > 0) {
+      const t = frames * 0.016;
+      const cx = (w * 1.0) / 2.0 + Math.sin(t) * (w * 1.0) / 4.0;
+      const cy = (h * 1.0) / 2.0 + Math.cos(t * 1.3) * (h * 1.0) / 5.0;
+      wgpuTextureClear(tex, 0.05, 0.07, 0.13, 1.0);
+      wgpuDrawCircle(tex, cx, cy, 42.0, 0.96, 0.25, 0.37, 1.0, 0.0);
+      wgpuDrawText(tex, 24.0, 24.0, "eris-wgpu on Android", 2.0, 1.0, 1.0, 1.0, 1.0);
+      wgpuFlush();
+      wgpuWindowPresent(tex);
+    }
+    frames = frames + 1;
+  }
+  console.log(`window loop ended after ${frames} frames`);
+  if (tex > 0) {
+    wgpuTextureDestroy(tex);
+  }
+  wgpuWindowClose();
+  wgpuShutdown();
+}

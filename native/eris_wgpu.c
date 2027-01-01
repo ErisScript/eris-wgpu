@@ -3950,7 +3950,130 @@ int32_t eris_wgpu_window_height(void) {
     return g_win_h;
 }
 
-#if defined(__linux__)
+#if defined(__ANDROID__)
+/* ---- Android (ANativeWindow) ----
+ * The Activity owns the OS window; the app never creates one. The standard
+ * window API is driven by the ErisScript runtime bridge
+ * (eris_android_bridge.c in the erisscript repo), which owns the
+ * android_native_app_glue state and publishes the current window through a
+ * small contract:
+ *   void *eris_android_native_window(void)    current ANativeWindow* or NULL
+ *   void  eris_android_pump_events(void)      drive the glue looper once
+ *   int   eris_android_destroy_requested(void) activity is finishing
+ * The contract symbols are weak: against a runtime that predates them they
+ * resolve to NULL and window_open reports -2 (no surface ever attaches)
+ * instead of failing the link. */
+#include <android/native_window.h>
+
+extern void *eris_android_native_window(void) __attribute__((weak));
+extern void eris_android_pump_events(void) __attribute__((weak));
+extern int eris_android_destroy_requested(void) __attribute__((weak));
+
+static ANativeWindow *g_android_window = NULL; /* acquired ref of the attached window */
+
+int32_t eris_wgpu_surface_attach_android_window(void *native_window, int32_t width, int32_t height) {
+    if (!native_window) return -1;
+    if (!g_device) {
+        if (eris_wgpu_init() != 0) return -2;
+    }
+    release_surface_resources();
+    WGPUSurfaceSourceAndroidNativeWindow asrc;
+    memset(&asrc, 0, sizeof(asrc));
+    asrc.chain.sType = WGPUSType_SurfaceSourceAndroidNativeWindow;
+    asrc.window = native_window;
+    WGPUSurfaceDescriptor sdesc;
+    memset(&sdesc, 0, sizeof(sdesc));
+    sdesc.nextInChain = &asrc.chain;
+    g_surface = wgpuInstanceCreateSurface(g_instance, &sdesc);
+    if (!g_surface || !configure_surface(width, height)) {
+        release_surface_resources();
+        return -3;
+    }
+    g_win_open = 1;
+    return 0;
+}
+
+/* Drop the swapchain and the acquired ANativeWindow reference, if any. */
+static void android_detach_window(void) {
+    release_surface_resources();
+    if (g_android_window) {
+        ANativeWindow_release(g_android_window);
+        g_android_window = NULL;
+    }
+}
+
+/* Reconcile the attached surface with the bridge's current window: attach on
+ * arrival, detach on removal, reconfigure (plus a resize event) on resize. */
+static void android_reconcile_window(void) {
+    void *cur = eris_android_native_window ? eris_android_native_window() : NULL;
+    if (cur != (void *)g_android_window) {
+        android_detach_window();
+        if (cur) {
+            ANativeWindow *win = (ANativeWindow *)cur;
+            ANativeWindow_acquire(win);
+            int32_t w = ANativeWindow_getWidth(win);
+            int32_t h = ANativeWindow_getHeight(win);
+            if (w <= 0) w = 1;
+            if (h <= 0) h = 1;
+            if (eris_wgpu_surface_attach_android_window(cur, w, h) == 0) {
+                g_android_window = win;
+                push_win_event(7, w, h);
+            } else {
+                ANativeWindow_release(win);
+            }
+        }
+        return;
+    }
+    if (g_android_window && g_surface) {
+        int32_t w = ANativeWindow_getWidth(g_android_window);
+        int32_t h = ANativeWindow_getHeight(g_android_window);
+        if (w > 0 && h > 0 && (w != g_win_w || h != g_win_h)) {
+            if (configure_surface(w, h)) push_win_event(7, w, h);
+        }
+    }
+}
+
+int32_t eris_wgpu_window_open(const char *title, int32_t width, int32_t height, int32_t resizable) {
+    (void)title; (void)width; (void)height; (void)resizable; /* the Activity owns all of these */
+    if (g_win_open) return 0;
+    if (!g_device) {
+        if (eris_wgpu_init() != 0) return -1;
+    }
+    if (!eris_android_native_window) return -2; /* runtime bridge predates the contract */
+    g_win_open = 1;
+    g_event_count = 0;
+    if (eris_android_pump_events) eris_android_pump_events();
+    android_reconcile_window();
+    return 0;
+}
+
+void eris_wgpu_window_close(void) {
+    android_detach_window();
+    g_win_open = 0;
+    g_event_count = 0;
+}
+
+void eris_wgpu_window_set_title(const char *title) {
+    (void)title; /* the Activity owns the title on Android */
+}
+
+void eris_wgpu_window_set_size(int32_t width, int32_t height) {
+    (void)width; (void)height; /* the Activity owns the window size on Android */
+}
+
+int32_t eris_wgpu_window_poll(void) {
+    g_event_count = 0;
+    if (!g_win_open) return 0;
+    if (eris_android_pump_events) eris_android_pump_events();
+    if (eris_android_destroy_requested && eris_android_destroy_requested()) {
+        eris_wgpu_window_close();
+        return 0;
+    }
+    android_reconcile_window();
+    return g_win_open;
+}
+
+#elif defined(__linux__)
 /* Dynamically loaded X11 (zero link-time -lX11 dependency; degrades cleanly headless). */
 typedef void ErisXDisplay;
 typedef unsigned long ErisXWindow;

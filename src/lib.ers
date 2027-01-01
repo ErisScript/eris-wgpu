@@ -83,7 +83,7 @@ import {
   eris_wgpu_mesh3d_set_light,
 } from "c:eris_wgpu.h";
 
-export const ERIS_WGPU_VERSION: string = "0.7.0";
+export const ERIS_WGPU_VERSION: string = "0.8.0";
 
 // All 13 Ebiten-compatible Porter-Duff / blend modes
 export const WGPU_BLEND_SOURCE_OVER: int = 0;
@@ -1197,6 +1197,13 @@ export function newCubeMesh3DLit(halfSize: float64, faceColors: float64[]): Mesh
 }
 
 // --- OS Window & WGPUSurface Swapchain ---
+// The same API works on Android (v0.8.0): the Activity owns the OS window,
+// so wgpuWindowOpen's title/size are advisory there — wgpuWindowPoll picks
+// up the ANativeWindow from the ErisScript runtime bridge, attaches the
+// swapchain, and reports size changes as WGPU_EVENT_RESIZE events. No
+// Android-specific calls are needed in app code. (Hosts with a custom glue
+// can attach a window directly via eris_wgpu_surface_attach_android_window
+// in the C header.)
 export function wgpuWindowOpen(title: string, width: int, height: int, resizable: bool): bool {
   wgpuInit();
   unsafe {
