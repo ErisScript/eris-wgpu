@@ -56,7 +56,8 @@ build_abi() {
         cp "$extract/lib/libwgpu_native.a" "$native_a"
     fi
 
-    local obj="$DL/eris_wgpu-${abi_dir}.o"
+    local tag="${abi_dir//\//-}"
+    local obj="$DL/eris_wgpu-${tag}.o"
     echo "Compiling eris_wgpu.c for $abi_dir ($triple)"
     "$CLANG" --target="$triple" -O2 -fPIC -Wall -Wextra -Werror \
         -I "$ROOT/native" -I "$ROOT/native/vendor" \

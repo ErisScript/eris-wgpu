@@ -66,7 +66,8 @@ foreach ($a in $abis) {
         Copy-Item (Join-Path $extract "lib\libwgpu_native.a") $nativeA
     }
 
-    $obj = Join-Path $dl ("eris_wgpu-" + $a.Dir + ".o")
+    $tag = $a.Dir -replace '[\\/]', '-'
+    $obj = Join-Path $dl ("eris_wgpu-" + $tag + ".o")
     Write-Host "compiling eris_wgpu.c for $($a.Dir) ($($a.Triple))"
     & $clang "--target=$($a.Triple)" -O2 -fPIC -Wall -Wextra -Werror `
         "-I$(Join-Path $Root 'native')" "-I$(Join-Path $Root 'native\vendor')" `
