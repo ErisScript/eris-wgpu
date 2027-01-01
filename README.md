@@ -14,6 +14,7 @@ Reusable **`wgpu-native` (WebGPU)** 2D GPU rendering library for [ErisScript](ht
 - **2D Triangle Mesh Pipeline (`DrawTriangles`)** — Indexed vertex-colored & textured triangles with `ClampToZero`, `Repeat`, and `ClampToEdge` addressing.
 - **Custom WGSL Fragment Shaders** — `newWgpuShader` with validation error scope diagnostics (`wgpuLastError`), `setVec4` (8 uniform slots), up to **4 texture slots** (`tex0..tex3`), `drawRectShader`/`4`, and `drawTrianglesShader`/`4`.
 - **Compute Shaders (v0.5.0)** — Typed GPU storage buffers (`f32`/`u32`) with CPU staging (`set*`/`upload`/`download`/`get*`), WGSL compute kernels via `newComputeShaderF32`/`U32` (`fn eris_compute(id)` over `eris_data0`/`eris_data1`), and synchronous readback — verified numerically on real GPUs up to 100,000-element dispatches.
+- **3D Meshes (v0.6.0, Roadmap #33 slice 1)** — Indexed triangle meshes with per-vertex colors and a per-draw MVP uniform, rendered into any surface with a Depth32Float depth buffer (Less compare — nearer fragments win regardless of draw order), row-major `mat4*` helpers (perspective / rotate / translate / scale), and a per-face-colored cube builder — verified pixel-exactly on a real GPU, including a depth-order proof.
 - **Batched WGSL Vector SDF & Bitmap Text** — Rounded rectangles, borders, circles, stroked rings, capsule anti-aliased lines, and bitmap text with strict painter Z-order flushing.
 - **Safe ErisScript API** — Consumers never need `unsafe` blocks or direct C header bindings.
 
@@ -104,7 +105,7 @@ wgpuShutdown();
 
 | Symbol | Value | Description |
 | --- | --- | --- |
-| `ERIS_WGPU_VERSION` | `"0.5.0"` | ライブラリバージョン文字列 |
+| `ERIS_WGPU_VERSION` | `"0.6.0"` | ライブラリバージョン文字列 |
 | `WGPU_BLEND_SOURCE_OVER` | `0` | 通常のアルファ合成 |
 | `WGPU_BLEND_COPY` | `1` | コピー（上書き） |
 | `WGPU_BLEND_LIGHTER` | `2` | 加算合成 |
@@ -237,6 +238,39 @@ output.download(); // [2.0, 4.0, 6.0, 8.0]
 | `wgpuDrawTrianglesShader4(dst, shader, src0..src3, blend, filter): void` | 4 テクスチャスロットのカスタムシェーダ三角形描画 |
 | `wgpuDrawRect(...)` / `wgpuDrawCircle(...)` / `wgpuDrawLine(...)` / `wgpuDrawText(...)` | 生テクスチャ ID 向け SDF プリミティブ・テキスト描画 |
 
+### 3D Meshes / 3D メッシュ (Roadmap #33)
+
+Indexed triangle meshes with per-vertex colors, rendered into a surface
+with a depth buffer (`Depth32Float`, Less compare): nearer fragments win
+regardless of draw order. Matrices are row-major `float64[16]`
+(`m[row * 4 + col]`, `clip = M * v`); the bridge transposes them into the
+WGSL column-major uniform layout.
+
+| Function / Class | Description |
+| --- | --- |
+| `Mesh3DBuilder().vertex(x, y, z, r, g, b).triangle(a, b, c).build(): Mesh3D` | Stage vertices (position + color) and indices, then commit to GPU buffers |
+| `mesh.renderTo(target, mvp, clear, r, g, b, a): void` | Draw into a `Surface`; the depth buffer persists per target across calls so scenes compose by depth, and `clear` resets both color and depth |
+| `newCubeMesh3D(halfSize, faceColors): Mesh3D` | Axis-aligned cube; `faceColors` = 18 floats (rgb for +X, -X, +Y, -Y, +Z, -Z) |
+| `mat4Identity / mat4Multiply / mat4Translate / mat4Scale / mat4RotateX/Y/Z` | Row-major 4x4 helpers; `mat4Multiply(a, b)` applies `b` first |
+| `mat4Perspective(fovY, aspect, near, far)` | Right-handed projection for WebGPU clip space (NDC depth 0..1) |
+| `mat4TransformPoint(m, x, y, z): float64[]` | CPU-side transform with perspective divide (returns NDC) |
+| `wgpuMesh3dBegin / Vertex / Index / Commit / Destroy / IndexCount / SetMvp / Render` | Low-level bridge functions |
+
+```ers
+const cube = newCubeMesh3D(1.0, [
+  1.0, 0.0, 0.0,  0.0, 1.0, 1.0,  0.0, 1.0, 0.0,
+  1.0, 0.0, 1.0,  0.0, 0.0, 1.0,  1.0, 1.0, 0.0,
+]);
+const mvp = mat4Multiply(
+  mat4Perspective(Math.PI / 3.0, 1.0, 0.1, 100.0),
+  mat4Multiply(mat4Translate(0.0, 0.0, -4.0), mat4RotateY(0.6)),
+);
+cube.renderTo(surface, mvp, true, 0.1, 0.1, 0.1, 1.0);
+```
+
+Slice 1 scope: fixed standard shader (vertex colors), no textures,
+lighting, or glTF yet — those are the follow-up slices of Roadmap #33.
+
 ### Window & Swapchain / ウィンドウ・入力イベント
 
 | Function | Description |
@@ -275,6 +309,17 @@ eris build tests/test_compute.ers --release \
 LD_LIBRARY_PATH="prebuilt/linux-x86_64" /tmp/test_compute
 ```
 
+3D mesh tests (GPU required; pixel-verified, including the depth-order proof):
+
+```bash
+eris build tests/test_mesh3d.ers --release \
+  -I native -I native/vendor \
+  -L prebuilt/linux-x86_64 \
+  --link eris_wgpu --link wgpu_native \
+  -o /tmp/test_mesh3d
+LD_LIBRARY_PATH="prebuilt/linux-x86_64" /tmp/test_mesh3d
+```
+
 <details>
 <summary>Optional: Rebuilding the C bridge from source</summary>
 
@@ -292,9 +337,11 @@ On Windows PowerShell:
 
 ## Web Support (WebAssembly + WebGPU / Canvas2D Fallback)
 
-`eris-wgpu` v0.4.0 runs directly in web browsers with zero code changes in callers. [`web/eris_wgpu_web.js`](web/eris_wgpu_web.js) implements all 64 `eris_wgpu_*` C FFI symbols in JavaScript using **browser WebGPU (`navigator.gpu`)** with the exact same WGSL shaders and 13 blend modes as native, and automatically falls back to a **Canvas2D / RGBA software rasterizer** when WebGPU is unavailable (older browsers or Node.js).
+`eris-wgpu` v0.4.0 runs directly in web browsers with zero code changes in callers. [`web/eris_wgpu_web.js`](web/eris_wgpu_web.js) implements all 72 `eris_wgpu_*` C FFI symbols in JavaScript using **browser WebGPU (`navigator.gpu`)** with the exact same WGSL shaders and 13 blend modes as native, and automatically falls back to a **Canvas2D / RGBA software rasterizer** when WebGPU is unavailable (older browsers or Node.js).
 
 Compute shaders (v0.5.0) run on the WebGPU backend; on the software backend compute creation fails with an explicit error (no WGSL engine). One Web difference: WebGPU buffer readback is asynchronous, so `ComputeBuffer.download()` starts the readback and staging reflects the results once the map resolves, whereas native blocks until the data is back.
+
+3D meshes (v0.6.0) likewise run on the WebGPU backend (real depth-tested render pipelines); on the software backend `Mesh3D.renderTo` fails with an explicit error (no 3D rasterizer). The target image's CPU staging is refreshed asynchronously after a render, the same readback difference as compute.
 
 ```bash
 # Build examples/web_demo.ers -> web/demo.wasm

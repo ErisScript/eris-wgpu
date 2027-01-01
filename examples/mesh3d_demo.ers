@@ -1,0 +1,67 @@
+// Demo for the eris-wgpu 3D Mesh API (Roadmap #33, slice 1):
+// renders a per-face-colored cube at four Y rotations and verifies the
+// facing color at the image center each time (blue +Z, cyan -X,
+// yellow -Z, red +X). Prints MESH3D DEMO OK when every angle matches.
+
+import {
+  wgpuInit,
+  wgpuShutdown,
+  wgpuAdapterInfo,
+  newSurface,
+  newCubeMesh3D,
+  mat4Multiply,
+  mat4Translate,
+  mat4RotateY,
+  mat4Perspective,
+} from "../src/lib.ers";
+
+function centerPixel(px: uint8[], w: int): [int, int, int] {
+  const idx = ((w / 2) * w + w / 2) * 4;
+  return [px[idx] + 0, px[idx + 1] + 0, px[idx + 2] + 0];
+}
+
+wgpuInit();
+console.log(`adapter: ${wgpuAdapterInfo()}`);
+
+const cube = newCubeMesh3D(1.0, [
+  1.0, 0.0, 0.0,
+  0.0, 1.0, 1.0,
+  0.0, 1.0, 0.0,
+  1.0, 0.0, 1.0,
+  0.0, 0.0, 1.0,
+  1.0, 1.0, 0.0,
+]);
+const proj = mat4Perspective(Math.PI / 3.0, 1.0, 0.1, 100.0);
+const view = mat4Translate(0.0, 0.0, -4.0);
+const img = newSurface(256, 256);
+
+const angles: float64[] = [0.0, Math.PI / 2.0, Math.PI, 3.0 * Math.PI / 2.0];
+const names: string[] = ["+Z (blue)", "-X (cyan)", "-Z (yellow)", "+X (red)"];
+const expect: int[] = [
+  0, 0, 255,
+  0, 255, 255,
+  255, 255, 0,
+  255, 0, 0,
+];
+
+let failures: int = 0;
+for (let i = 0; i < 4; i++) {
+  const mvp = mat4Multiply(proj, mat4Multiply(view, mat4RotateY(angles[i])));
+  cube.renderTo(img, mvp, true, 0.1, 0.1, 0.1, 1.0);
+  const px = img.readRgba();
+  const [r, g, b] = centerPixel(px, 256);
+  const er = expect[i * 3];
+  const eg = expect[i * 3 + 1];
+  const eb = expect[i * 3 + 2];
+  const ok = r === er && g === eg && b === eb;
+  if (!ok) { failures = failures + 1; }
+  console.log(`angle ${i}: center=(${r},${g},${b}) expected ${names[i]} -> ${ok ? "OK" : "MISMATCH"}`);
+}
+
+cube.dispose();
+img.dispose();
+wgpuShutdown();
+if (failures > 0) {
+  throw new Error(`mesh3d demo: ${failures} angle(s) mismatched`);
+}
+console.log("MESH3D DEMO OK");

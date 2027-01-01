@@ -604,6 +604,93 @@ export async function createErisWgpuRuntime(options = {}) {
   let nextComputeId = 1;
   const computes = new Map();
 
+  // Shared 3D mesh registry + builder staging (Roadmap #33)
+  let nextMesh3dId = 1;
+  const meshes3d = new Map();
+  let m3dStageVerts = []; // 6 floats per vertex: xyz + rgb
+  let m3dStageIdx = [];
+  let m3dMvp = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; // row-major
+  let m3dRes = null; // lazy WebGPU pipeline resources
+
+  const MESH3D_WGSL = `
+struct ErisUniforms { mvp: mat4x4<f32>, };
+@group(0) @binding(0) var<uniform> u: ErisUniforms;
+struct ErisVIn { @location(0) pos: vec3<f32>, @location(1) color: vec3<f32>, };
+struct ErisVOut { @builtin(position) clip: vec4<f32>, @location(0) color: vec3<f32>, };
+@vertex fn vs_main(v: ErisVIn) -> ErisVOut {
+  var o: ErisVOut;
+  o.clip = u.mvp * vec4<f32>(v.pos, 1.0);
+  o.color = v.color;
+  return o;
+}
+@fragment fn fs_main(v: ErisVOut) -> @location(0) vec4<f32> {
+  return vec4<f32>(v.color, 1.0);
+}
+`;
+
+  function ensureMesh3dRes() {
+    if (m3dRes) return m3dRes;
+    if (backend !== "webgpu" || !gpuDevice) return null;
+    const device = gpuDevice;
+    const module = device.createShaderModule({ code: MESH3D_WGSL });
+    const bgl = device.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform", minBindingSize: 64 } }],
+    });
+    const pl = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+    const ubuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const bg = device.createBindGroup({ layout: bgl, entries: [{ binding: 0, resource: { buffer: ubuf, offset: 0, size: 64 } }] });
+    const pipe = device.createRenderPipeline({
+      layout: pl,
+      vertex: {
+        module, entryPoint: "vs_main",
+        buffers: [{
+          arrayStride: 24,
+          attributes: [
+            { format: "float32x3", offset: 0, shaderLocation: 0 },
+            { format: "float32x3", offset: 12, shaderLocation: 1 },
+          ],
+        }],
+      },
+      fragment: {
+        module, entryPoint: "fs_main",
+        targets: [{
+          format: "rgba8unorm",
+          blend: {
+            color: { operation: "add", srcFactor: "one", dstFactor: "zero" },
+            alpha: { operation: "add", srcFactor: "one", dstFactor: "zero" },
+          },
+        }],
+      },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+    });
+    m3dRes = { module, bgl, pl, ubuf, bg, pipe };
+    return m3dRes;
+  }
+
+  // Copy a GPU-rendered image back into its CPU staging (async, like the
+  // compute download): img.rgba reflects the render once the map resolves.
+  function refreshImageRgbaAsync(img) {
+    if (backend !== "webgpu" || !gpuDevice || !img.tex) return;
+    const rowBytes = img.w * 4;
+    const paddedRow = (rowBytes + 255) & ~255;
+    const size = paddedRow * img.h;
+    const rbuf = gpuDevice.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const enc = gpuDevice.createCommandEncoder();
+    enc.copyTextureToBuffer({ texture: img.tex }, { buffer: rbuf, bytesPerRow: paddedRow, rowsPerImage: img.h }, [img.w, img.h, 1]);
+    gpuQueue.submit([enc.finish()]);
+    rbuf.mapAsync(GPUMapMode.READ).then(() => {
+      const mapped = new Uint8Array(rbuf.getMappedRange());
+      for (let y = 0; y < img.h; y++) {
+        img.rgba.set(mapped.subarray(y * paddedRow, y * paddedRow + rowBytes), y * rowBytes);
+      }
+      rbuf.unmap();
+      rbuf.destroy();
+    }).catch(() => {
+      try { rbuf.destroy(); } catch (e) { /* already gone */ }
+    });
+  }
+
   // Shared triangle builder
   let triVerts = []; // flat floats: dstX, dstY, srcX, srcY, r, g, b, a
   let triIndices = [];
@@ -1368,6 +1455,7 @@ export async function createErisWgpuRuntime(options = {}) {
     eris_wgpu_image_clear(id, r, g, b, a) {
       const img = images.get(id);
       if (!img) return;
+      img.depthValid = false; // clearing the color resets the 3D scene
       if (vecDst === id) { vecPrims = []; vecSpans = []; vecChars = []; vecDst = 0; }
       else if (vecDst !== 0) flushVecBatch();
       const br = Math.round(clamp01(r) * 255);
@@ -1825,6 +1913,119 @@ export async function createErisWgpuRuntime(options = {}) {
       pass.dispatchWorkgroups(workgroupsX >>> 0, 1, 1);
       pass.end();
       gpuQueue.submit([enc.finish()]);
+      return 0;
+    },
+
+    // ---- 3D Mesh API (Roadmap #33, slice 1) ----
+    // Mirrors the native bridge: staging builder, per-draw row-major MVP,
+    // Depth32Float + Less depth testing into an existing image. WebGPU
+    // backend only; the software (Canvas2D) backend has no 3D rasterizer
+    // and render fails loudly with -6. CPU staging of the target image is
+    // refreshed asynchronously after a render (same documented Web
+    // difference as compute download).
+    eris_wgpu_mesh3d_begin() {
+      m3dStageVerts = [];
+      m3dStageIdx = [];
+    },
+    eris_wgpu_mesh3d_vertex(x, y, z, r, g, b) {
+      m3dStageVerts.push(x, y, z, r, g, b);
+    },
+    eris_wgpu_mesh3d_index(index) {
+      if (index < 0) return;
+      m3dStageIdx.push(index >>> 0);
+    },
+    eris_wgpu_mesh3d_commit() {
+      if (m3dStageVerts.length === 0 || m3dStageIdx.length === 0) return -2;
+      const id = nextMesh3dId++;
+      const verts = new Float32Array(m3dStageVerts);
+      const idx = new Uint32Array(m3dStageIdx);
+      const mesh = { id, vcount: verts.length / 6, icount: idx.length, vbuf: null, ibuf: null };
+      if (backend === "webgpu" && gpuDevice) {
+        mesh.vbuf = gpuDevice.createBuffer({ size: verts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+        gpuQueue.writeBuffer(mesh.vbuf, 0, verts);
+        mesh.ibuf = gpuDevice.createBuffer({ size: idx.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+        gpuQueue.writeBuffer(mesh.ibuf, 0, idx);
+      }
+      meshes3d.set(id, mesh);
+      return id;
+    },
+    eris_wgpu_mesh3d_destroy(id) {
+      const mesh = meshes3d.get(id);
+      if (!mesh) return;
+      mesh.vbuf?.destroy?.();
+      mesh.ibuf?.destroy?.();
+      meshes3d.delete(id);
+    },
+    eris_wgpu_mesh3d_index_count(id) {
+      const mesh = meshes3d.get(id);
+      return mesh ? mesh.icount : 0;
+    },
+    eris_wgpu_mesh3d_set_mvp_row(row, c0, c1, c2, c3) {
+      if (row < 0 || row > 3) return;
+      m3dMvp[row * 4] = c0;
+      m3dMvp[row * 4 + 1] = c1;
+      m3dMvp[row * 4 + 2] = c2;
+      m3dMvp[row * 4 + 3] = c3;
+    },
+    eris_wgpu_mesh3d_render(meshId, targetId, clear, r, g, b, a) {
+      const mesh = meshes3d.get(meshId);
+      const img = images.get(targetId);
+      if (!mesh || !img) return -1;
+      if (backend !== "webgpu" || !gpuDevice || !img.tex || !mesh.vbuf || !mesh.ibuf) {
+        setLastError("3D mesh rendering is not supported on the software (Canvas2D) backend");
+        return -6;
+      }
+      const res = ensureMesh3dRes();
+      if (!res) return -6;
+      flushVecBatch();
+      if (!clear && img.dirty) uploadImageGpu(img);
+      const uni = new Float32Array(16);
+      for (let row = 0; row < 4; row++) {
+        for (let col = 0; col < 4; col++) {
+          uni[col * 4 + row] = m3dMvp[row * 4 + col];
+        }
+      }
+      gpuQueue.writeBuffer(res.ubuf, 0, uni);
+      // The depth buffer is cached per target image and persists across
+      // render calls (multi-mesh scenes compose by depth), mirroring the
+      // native bridge; it is (re)cleared on clear, first use, and after
+      // eris_wgpu_image_clear.
+      if (!img.depthTex) {
+        img.depthTex = gpuDevice.createTexture({
+          size: [img.w, img.h, 1],
+          format: "depth32float",
+          usage: GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+        img.depthView = img.depthTex.createView();
+        img.depthValid = false;
+      }
+      const clearDepth = clear || !img.depthValid;
+      const enc = gpuDevice.createCommandEncoder();
+      const pass = enc.beginRenderPass({
+        colorAttachments: [{
+          view: img.view,
+          loadOp: clear ? "clear" : "load",
+          clearValue: { r, g, b, a },
+          storeOp: "store",
+        }],
+        depthStencilAttachment: {
+          view: img.depthView,
+          depthLoadOp: clearDepth ? "clear" : "load",
+          depthClearValue: 1.0,
+          depthStoreOp: "store",
+        },
+      });
+      pass.setPipeline(res.pipe);
+      pass.setBindGroup(0, res.bg);
+      pass.setVertexBuffer(0, mesh.vbuf);
+      pass.setIndexBuffer(mesh.ibuf, "uint32");
+      pass.drawIndexed(mesh.icount, 1, 0, 0, 0);
+      pass.end();
+      gpuQueue.submit([enc.finish()]);
+      img.depthValid = true;
+      img.dirty = false;
+      drawCallCount++;
+      refreshImageRgbaAsync(img);
       return 0;
     },
 

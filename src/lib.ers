@@ -66,9 +66,17 @@ import {
   eris_wgpu_compute_create_u32,
   eris_wgpu_compute_destroy,
   eris_wgpu_compute_dispatch,
+  eris_wgpu_mesh3d_begin,
+  eris_wgpu_mesh3d_vertex,
+  eris_wgpu_mesh3d_index,
+  eris_wgpu_mesh3d_commit,
+  eris_wgpu_mesh3d_destroy,
+  eris_wgpu_mesh3d_index_count,
+  eris_wgpu_mesh3d_set_mvp_row,
+  eris_wgpu_mesh3d_render,
 } from "c:eris_wgpu.h";
 
-export const ERIS_WGPU_VERSION: string = "0.5.0";
+export const ERIS_WGPU_VERSION: string = "0.6.0";
 
 // All 13 Ebiten-compatible Porter-Duff / blend modes
 export const WGPU_BLEND_SOURCE_OVER: int = 0;
@@ -721,6 +729,280 @@ export function newComputeShaderF32(wgslBody: string): ComputeShader {
 
 export function newComputeShaderU32(wgslBody: string): ComputeShader {
   return new ComputeShader(wgpuComputeCreateU32(wgslBody));
+}
+
+// --- 3D Meshes (Roadmap #33, slice 1) ---
+// Indexed triangle meshes with per-vertex colors, rendered into a Surface
+// with a depth buffer (nearer fragments win regardless of draw order).
+// Matrices are row-major float64[16] (m[row * 4 + col]); clip = M * v.
+
+export function wgpuMesh3dBegin(): void {
+  wgpuInit();
+  unsafe {
+    eris_wgpu_mesh3d_begin();
+  }
+}
+
+export function wgpuMesh3dVertex(x: float64, y: float64, z: float64, r: float64, g: float64, b: float64): void {
+  if (!gInitialized) { return; }
+  unsafe {
+    eris_wgpu_mesh3d_vertex(x, y, z, r, g, b);
+  }
+}
+
+export function wgpuMesh3dIndex(idx: int): void {
+  if (!gInitialized) { return; }
+  unsafe {
+    eris_wgpu_mesh3d_index(idx);
+  }
+}
+
+export function wgpuMesh3dCommit(): int {
+  wgpuInit();
+  let id = -1;
+  unsafe {
+    id = eris_wgpu_mesh3d_commit() + 0;
+  }
+  if (id <= 0) {
+    const detail = wgpuLastError();
+    if (detail.length > 0) {
+      throw new Error(`eris_wgpu_mesh3d_commit failed with code ${id}: ${detail}`);
+    }
+    throw new Error(`eris_wgpu_mesh3d_commit failed with code ${id}`);
+  }
+  return id;
+}
+
+export function wgpuMesh3dDestroy(id: int): void {
+  if (id <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_mesh3d_destroy(id);
+  }
+}
+
+export function wgpuMesh3dIndexCount(id: int): int {
+  if (id <= 0 || !gInitialized) { return 0; }
+  unsafe {
+    return eris_wgpu_mesh3d_index_count(id) + 0;
+  }
+}
+
+export function wgpuMesh3dSetMvp(mvp: float64[]): void {
+  if (!gInitialized) { return; }
+  unsafe {
+    for (let row = 0; row < 4; row++) {
+      eris_wgpu_mesh3d_set_mvp_row(row, mvp[row * 4], mvp[row * 4 + 1], mvp[row * 4 + 2], mvp[row * 4 + 3]);
+    }
+  }
+}
+
+export function wgpuMesh3dRender(meshId: int, targetId: int, mvp: float64[], clear: bool, r: float64, g: float64, b: float64, a: float64): void {
+  wgpuInit();
+  wgpuMesh3dSetMvp(mvp);
+  let rc = 0;
+  unsafe {
+    rc = eris_wgpu_mesh3d_render(meshId, targetId, clear ? 1 : 0, r, g, b, a) + 0;
+  }
+  if (rc !== 0) {
+    const detail = wgpuLastError();
+    if (detail.length > 0) {
+      throw new Error(`eris_wgpu_mesh3d_render(${meshId}) failed with code ${rc}: ${detail}`);
+    }
+    throw new Error(`eris_wgpu_mesh3d_render(${meshId}) failed with code ${rc}`);
+  }
+}
+
+// Row-major 4x4 helpers. Multiplication composes like function
+// application: mat4Multiply(a, b) applies b first, then a.
+export function mat4Identity(): float64[] {
+  return [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+  ];
+}
+
+export function mat4Multiply(a: float64[], b: float64[]): float64[] {
+  const out: float64[] = [];
+  for (let row = 0; row < 4; row++) {
+    for (let col = 0; col < 4; col++) {
+      let s = 0.0;
+      for (let k = 0; k < 4; k++) {
+        s = s + a[row * 4 + k] * b[k * 4 + col];
+      }
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+export function mat4Translate(x: float64, y: float64, z: float64): float64[] {
+  return [
+    1.0, 0.0, 0.0, x,
+    0.0, 1.0, 0.0, y,
+    0.0, 0.0, 1.0, z,
+    0.0, 0.0, 0.0, 1.0,
+  ];
+}
+
+export function mat4Scale(x: float64, y: float64, z: float64): float64[] {
+  return [
+    x, 0.0, 0.0, 0.0,
+    0.0, y, 0.0, 0.0,
+    0.0, 0.0, z, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+  ];
+}
+
+export function mat4RotateX(radians: float64): float64[] {
+  const c = Math.cos(radians);
+  const s = Math.sin(radians);
+  return [
+    1.0, 0.0, 0.0, 0.0,
+    0.0, c, 0.0 - s, 0.0,
+    0.0, s, c, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+  ];
+}
+
+export function mat4RotateY(radians: float64): float64[] {
+  const c = Math.cos(radians);
+  const s = Math.sin(radians);
+  return [
+    c, 0.0, s, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0 - s, 0.0, c, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+  ];
+}
+
+export function mat4RotateZ(radians: float64): float64[] {
+  const c = Math.cos(radians);
+  const s = Math.sin(radians);
+  return [
+    c, 0.0 - s, 0.0, 0.0,
+    s, c, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+  ];
+}
+
+// Right-handed perspective projection for WebGPU clip space
+// (camera looks down -Z, NDC depth 0 at near, 1 at far).
+export function mat4Perspective(fovYRadians: float64, aspect: float64, near: float64, far: float64): float64[] {
+  const f = 1.0 / Math.tan(fovYRadians / 2.0);
+  const a = far / (near - far);
+  const b = near * far / (near - far);
+  return [
+    f / aspect, 0.0, 0.0, 0.0,
+    0.0, f, 0.0, 0.0,
+    0.0, 0.0, a, b,
+    0.0, 0.0, -1.0, 0.0,
+  ];
+}
+
+// Transform a point by m with perspective divide; returns [x, y, z] in NDC.
+export function mat4TransformPoint(m: float64[], x: float64, y: float64, z: float64): float64[] {
+  const cx = m[0] * x + m[1] * y + m[2] * z + m[3];
+  const cy = m[4] * x + m[5] * y + m[6] * z + m[7];
+  const cz = m[8] * x + m[9] * y + m[10] * z + m[11];
+  const cw = m[12] * x + m[13] * y + m[14] * z + m[15];
+  return [cx / cw, cy / cw, cz / cw];
+}
+
+export class Mesh3D {
+  id: int = -1;
+  indexCount: int = 0;
+  disposed: bool = false;
+
+  constructor(id: int, indexCount: int) {
+    this.id = id;
+    this.indexCount = indexCount;
+  }
+
+  // Render into target. When clear is false the existing target content
+  // and its depth buffer are kept, so scenes compose across calls;
+  // clear = true resets both color and depth.
+  renderTo(target: Surface, mvp: float64[], clear: bool, r: float64, g: float64, b: float64, a: float64): void {
+    if (this.disposed) { return; }
+    wgpuMesh3dRender(this.id, target.id, mvp, clear, r, g, b, a);
+  }
+
+  dispose(): void {
+    if (this.disposed) { return; }
+    wgpuMesh3dDestroy(this.id);
+    this.id = -1;
+    this.disposed = true;
+  }
+}
+
+export class Mesh3DBuilder {
+  vertexCount: int = 0;
+  indexTotal: int = 0;
+
+  constructor() {
+    wgpuMesh3dBegin();
+  }
+
+  vertex(x: float64, y: float64, z: float64, r: float64, g: float64, b: float64): Mesh3DBuilder {
+    wgpuMesh3dVertex(x, y, z, r, g, b);
+    this.vertexCount = this.vertexCount + 1;
+    return this;
+  }
+
+  index(i: int): Mesh3DBuilder {
+    wgpuMesh3dIndex(i);
+    this.indexTotal = this.indexTotal + 1;
+    return this;
+  }
+
+  triangle(a: int, b: int, c: int): Mesh3DBuilder {
+    this.index(a);
+    this.index(b);
+    this.index(c);
+    return this;
+  }
+
+  build(): Mesh3D {
+    const id = wgpuMesh3dCommit();
+    return new Mesh3D(id, wgpuMesh3dIndexCount(id));
+  }
+}
+
+// Axis-aligned cube centered at the origin with per-face colors.
+// faceColors holds 18 floats: rgb for +X, -X, +Y, -Y, +Z, -Z faces.
+export function newCubeMesh3D(halfSize: float64, faceColors: float64[]): Mesh3D {
+  const h = halfSize;
+  // Per face: 4 corners (counter-clockwise seen from outside), outward axis.
+  const faces: float64[] = [
+    // +X
+    h, -h, h, h, h, h, h, h, -h, h, -h, -h,
+    // -X
+    0.0 - h, -h, -h, 0.0 - h, h, -h, 0.0 - h, h, h, 0.0 - h, -h, h,
+    // +Y
+    -h, h, h, h, h, h, h, h, -h, -h, h, -h,
+    // -Y
+    -h, 0.0 - h, -h, h, 0.0 - h, -h, h, 0.0 - h, h, -h, 0.0 - h, h,
+    // +Z
+    -h, -h, h, h, -h, h, h, h, h, -h, h, h,
+    // -Z
+    h, -h, 0.0 - h, -h, -h, 0.0 - h, -h, h, 0.0 - h, h, h, 0.0 - h,
+  ];
+  const b = new Mesh3DBuilder();
+  for (let f = 0; f < 6; f++) {
+    const cr = faceColors[f * 3];
+    const cg = faceColors[f * 3 + 1];
+    const cb = faceColors[f * 3 + 2];
+    const base = f * 4;
+    for (let v = 0; v < 4; v++) {
+      const o = (base + v) * 3;
+      b.vertex(faces[o], faces[o + 1], faces[o + 2], cr, cg, cb);
+    }
+    b.triangle(base, base + 1, base + 2);
+    b.triangle(base, base + 2, base + 3);
+  }
+  return b.build();
 }
 
 // --- OS Window & WGPUSurface Swapchain ---

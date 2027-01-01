@@ -29,6 +29,7 @@
 #define ERIS_WGPU_MAX_EVENTS      256
 #define ERIS_WGPU_INIT_CBUFFERS   64
 #define ERIS_WGPU_INIT_COMPUTES   32
+#define ERIS_WGPU_INIT_MESHES3D   32
 #define ERIS_WGPU_COMPUTE_WG      64 /* must match @workgroup_size in COMPUTE_SUFFIX */
 
 typedef struct {
@@ -40,6 +41,12 @@ typedef struct {
     WGPUTexture tex;
     WGPUTextureView view;
     WGPUBindGroup tri_bg[2]; /* 0=nearest, 1=linear */
+    /* Lazily created depth attachment for the 3D mesh API; persists
+     * across render calls so multi-mesh scenes compose by depth.
+     * depth_valid is reset by image_clear (scene reset). */
+    WGPUTexture depth_tex;
+    WGPUTextureView depth_view;
+    int32_t depth_valid;
 } ErisWgpuImage;
 
 typedef struct {
@@ -108,6 +115,16 @@ typedef struct {
     WGPUPipelineLayout pl;
     WGPUComputePipeline pipe;
 } ErisWgpuCompute;
+
+/* 3D mesh (Roadmap #33 slice 1): interleaved vertices, 6 x f32 each
+ * (position xyz + color rgb), u32 indices, per-draw MVP uniform. */
+typedef struct {
+    int32_t in_use;
+    WGPUBuffer vbuf;
+    WGPUBuffer ibuf;
+    uint32_t vcount;
+    uint32_t icount;
+} ErisWgpuMesh3d;
 
 typedef struct {
     float width, height;
@@ -220,6 +237,30 @@ static ErisWgpuCBuffer *g_cbuffers = NULL;
 static int32_t g_cbuffer_cap = 0;
 static ErisWgpuCompute *g_computes = NULL;
 static int32_t g_compute_cap = 0;
+static ErisWgpuMesh3d *g_meshes3d = NULL;
+static int32_t g_mesh3d_cap = 0;
+/* Mesh3D builder staging (single builder, like the tri staging). */
+static float *g_m3d_stage_verts = NULL; /* 6 floats per vertex */
+static uint32_t g_m3d_stage_vcount = 0;
+static uint32_t g_m3d_stage_vcap = 0;
+static uint32_t *g_m3d_stage_idx = NULL;
+static uint32_t g_m3d_stage_icount = 0;
+static uint32_t g_m3d_stage_icap = 0;
+/* Staged MVP, row-major (m[row*4+col]); transposed to the WGSL
+ * column-major uniform layout at render time. */
+static float g_m3d_mvp[16] = {
+    1.0f, 0.0f, 0.0f, 0.0f,
+    0.0f, 1.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 1.0f, 0.0f,
+    0.0f, 0.0f, 0.0f, 1.0f,
+};
+/* Shared 3D pipeline state, created lazily on first render. */
+static WGPUShaderModule g_m3d_shader = NULL;
+static WGPUBindGroupLayout g_m3d_bgl = NULL;
+static WGPUPipelineLayout g_m3d_pl = NULL;
+static WGPURenderPipeline g_m3d_pipe = NULL;
+static WGPUBuffer g_m3d_ubuf = NULL;
+static WGPUBindGroup g_m3d_bg = NULL;
 static char g_adapter_name[256] = "unknown";
 static char g_last_error[1024] = "";
 static int32_t g_draw_call_count = 0;
@@ -919,6 +960,24 @@ static ErisWgpuCompute *get_compute(int32_t id) {
     return cp->in_use ? cp : NULL;
 }
 
+static int ensure_mesh3d_cap(int32_t min_cap) {
+    if (min_cap <= g_mesh3d_cap) return 1;
+    int32_t ncap = g_mesh3d_cap == 0 ? ERIS_WGPU_INIT_MESHES3D : g_mesh3d_cap;
+    while (ncap < min_cap) ncap *= 2;
+    ErisWgpuMesh3d *arr = (ErisWgpuMesh3d *)realloc(g_meshes3d, (size_t)ncap * sizeof(ErisWgpuMesh3d));
+    if (!arr) return 0;
+    memset(arr + g_mesh3d_cap, 0, (size_t)(ncap - g_mesh3d_cap) * sizeof(ErisWgpuMesh3d));
+    g_meshes3d = arr;
+    g_mesh3d_cap = ncap;
+    return 1;
+}
+
+static ErisWgpuMesh3d *get_mesh3d(int32_t id) {
+    if (!g_meshes3d || id < 1 || id > g_mesh3d_cap) return NULL;
+    ErisWgpuMesh3d *m = &g_meshes3d[id - 1];
+    return m->in_use ? m : NULL;
+}
+
 static WGPURenderPipeline get_shader_rect_pipe(ErisWgpuShader *sh, int32_t blend_mode) {
     int32_t bm = clamp_blend(blend_mode);
     if (sh->rect_pipes[bm]) return sh->rect_pipes[bm];
@@ -1341,6 +1400,24 @@ void eris_wgpu_shutdown(void) {
     free(g_cbuffers);
     g_cbuffers = NULL;
     g_cbuffer_cap = 0;
+    for (int32_t i = 1; i <= g_mesh3d_cap; i++) {
+        eris_wgpu_mesh3d_destroy(i);
+    }
+    free(g_meshes3d);
+    g_meshes3d = NULL;
+    g_mesh3d_cap = 0;
+    free(g_m3d_stage_verts);
+    g_m3d_stage_verts = NULL;
+    g_m3d_stage_vcount = 0; g_m3d_stage_vcap = 0;
+    free(g_m3d_stage_idx);
+    g_m3d_stage_idx = NULL;
+    g_m3d_stage_icount = 0; g_m3d_stage_icap = 0;
+    if (g_m3d_bg) { wgpuBindGroupRelease(g_m3d_bg); g_m3d_bg = NULL; }
+    if (g_m3d_ubuf) { wgpuBufferRelease(g_m3d_ubuf); g_m3d_ubuf = NULL; }
+    if (g_m3d_pipe) { wgpuRenderPipelineRelease(g_m3d_pipe); g_m3d_pipe = NULL; }
+    if (g_m3d_pl) { wgpuPipelineLayoutRelease(g_m3d_pl); g_m3d_pl = NULL; }
+    if (g_m3d_bgl) { wgpuBindGroupLayoutRelease(g_m3d_bgl); g_m3d_bgl = NULL; }
+    if (g_m3d_shader) { wgpuShaderModuleRelease(g_m3d_shader); g_m3d_shader = NULL; }
     free(g_qbatch_verts);
     g_qbatch_verts = NULL;
     free(g_qbatch_indices);
@@ -1478,6 +1555,8 @@ void eris_wgpu_image_destroy(int32_t id) {
     if (g_vec_dst == id) flush_vec_batch();
     if (img->tri_bg[0]) wgpuBindGroupRelease(img->tri_bg[0]);
     if (img->tri_bg[1]) wgpuBindGroupRelease(img->tri_bg[1]);
+    if (img->depth_view) wgpuTextureViewRelease(img->depth_view);
+    if (img->depth_tex) wgpuTextureRelease(img->depth_tex);
     if (img->view) wgpuTextureViewRelease(img->view);
     if (img->tex) wgpuTextureRelease(img->tex);
     free(img->cpu_rgba);
@@ -1579,6 +1658,7 @@ void eris_wgpu_image_clear(int32_t id, double r, double g, double b, double a) {
         flush_vec_batch();
     }
     img->dirty = 0;
+    img->depth_valid = 0; /* clearing the color resets the 3D scene */
     if (img->cpu_rgba) {
         double cr = r < 0.0 ? 0.0 : (r > 1.0 ? 1.0 : r);
         double cg = g < 0.0 ? 0.0 : (g > 1.0 ? 1.0 : g);
@@ -2636,6 +2716,355 @@ int32_t eris_wgpu_compute_dispatch(int32_t compute_id, int32_t buf0, int32_t buf
     wgpuDevicePoll(g_device, true, NULL);
 
     if (es.done && es.type != WGPUErrorType_NoError) return -4;
+    return 0;
+}
+
+/* ================= 3D Mesh API (Roadmap #33, slice 1) =================
+ * Indexed triangle meshes (position xyz + color rgb per vertex) rendered
+ * into an existing image with a Depth32Float depth buffer and Less
+ * compare, so nearer fragments win regardless of draw order. One shared
+ * pipeline with a per-draw MVP uniform (column-major mat4 in WGSL). */
+
+static const char *MESH3D_WGSL =
+"struct ErisUniforms { mvp: mat4x4<f32>, };\n"
+"@group(0) @binding(0) var<uniform> u: ErisUniforms;\n"
+"struct ErisVIn { @location(0) pos: vec3<f32>, @location(1) color: vec3<f32>, };\n"
+"struct ErisVOut { @builtin(position) clip: vec4<f32>, @location(0) color: vec3<f32>, };\n"
+"@vertex fn vs_main(v: ErisVIn) -> ErisVOut {\n"
+"  var o: ErisVOut;\n"
+"  o.clip = u.mvp * vec4<f32>(v.pos, 1.0);\n"
+"  o.color = v.color;\n"
+"  return o;\n"
+"}\n"
+"@fragment fn fs_main(v: ErisVOut) -> @location(0) vec4<f32> {\n"
+"  return vec4<f32>(v.color, 1.0);\n"
+"}\n";
+
+static int ensure_m3d_pipeline(void) {
+    if (g_m3d_pipe) return 1;
+    if (!g_device) return 0;
+
+    g_last_error[0] = '\0';
+    ErrorScopeReq es;
+    memset(&es, 0, sizeof(es));
+    wgpuDevicePushErrorScope(g_device, WGPUErrorFilter_Validation);
+
+    WGPUShaderSourceWGSL src_wgsl;
+    memset(&src_wgsl, 0, sizeof(src_wgsl));
+    src_wgsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    src_wgsl.code = sv(MESH3D_WGSL);
+    WGPUShaderModuleDescriptor smd;
+    memset(&smd, 0, sizeof(smd));
+    smd.nextInChain = &src_wgsl.chain;
+    smd.label = sv("eris_wgpu_mesh3d_shader");
+    g_m3d_shader = wgpuDeviceCreateShaderModule(g_device, &smd);
+
+    WGPUBindGroupLayoutEntry entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.binding = 0;
+    entry.visibility = WGPUShaderStage_Vertex;
+    entry.buffer.type = WGPUBufferBindingType_Uniform;
+    entry.buffer.hasDynamicOffset = WGPU_FALSE;
+    entry.buffer.minBindingSize = 64;
+    WGPUBindGroupLayoutDescriptor bgld;
+    memset(&bgld, 0, sizeof(bgld));
+    bgld.label = sv("eris_wgpu_mesh3d_bgl");
+    bgld.entryCount = 1;
+    bgld.entries = &entry;
+    g_m3d_bgl = wgpuDeviceCreateBindGroupLayout(g_device, &bgld);
+
+    if (g_m3d_bgl) {
+        WGPUPipelineLayoutDescriptor pld;
+        memset(&pld, 0, sizeof(pld));
+        pld.label = sv("eris_wgpu_mesh3d_pl");
+        pld.bindGroupLayoutCount = 1;
+        pld.bindGroupLayouts = &g_m3d_bgl;
+        g_m3d_pl = wgpuDeviceCreatePipelineLayout(g_device, &pld);
+    }
+
+    if (g_m3d_pl) {
+        WGPUBufferDescriptor bd;
+        memset(&bd, 0, sizeof(bd));
+        bd.label = sv("eris_wgpu_mesh3d_uniform");
+        bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+        bd.size = 64;
+        g_m3d_ubuf = wgpuDeviceCreateBuffer(g_device, &bd);
+    }
+    if (g_m3d_ubuf) {
+        WGPUBindGroupEntry bge;
+        memset(&bge, 0, sizeof(bge));
+        bge.binding = 0;
+        bge.buffer = g_m3d_ubuf;
+        bge.offset = 0;
+        bge.size = 64;
+        WGPUBindGroupDescriptor bgd;
+        memset(&bgd, 0, sizeof(bgd));
+        bgd.label = sv("eris_wgpu_mesh3d_bg");
+        bgd.layout = g_m3d_bgl;
+        bgd.entryCount = 1;
+        bgd.entries = &bge;
+        g_m3d_bg = wgpuDeviceCreateBindGroup(g_device, &bgd);
+    }
+
+    if (g_m3d_shader && g_m3d_pl && g_m3d_bg) {
+        WGPUVertexAttribute attrs[2];
+        memset(attrs, 0, sizeof(attrs));
+        attrs[0].format = WGPUVertexFormat_Float32x3;
+        attrs[0].offset = 0;
+        attrs[0].shaderLocation = 0;
+        attrs[1].format = WGPUVertexFormat_Float32x3;
+        attrs[1].offset = 12;
+        attrs[1].shaderLocation = 1;
+        WGPUVertexBufferLayout vbl;
+        memset(&vbl, 0, sizeof(vbl));
+        vbl.arrayStride = 24;
+        vbl.stepMode = WGPUVertexStepMode_Vertex;
+        vbl.attributeCount = 2;
+        vbl.attributes = attrs;
+
+        WGPUBlendState bs;
+        memset(&bs, 0, sizeof(bs));
+        bs.color.operation = WGPUBlendOperation_Add;
+        bs.color.srcFactor = WGPUBlendFactor_One;
+        bs.color.dstFactor = WGPUBlendFactor_Zero;
+        bs.alpha.operation = WGPUBlendOperation_Add;
+        bs.alpha.srcFactor = WGPUBlendFactor_One;
+        bs.alpha.dstFactor = WGPUBlendFactor_Zero;
+        WGPUColorTargetState cts;
+        memset(&cts, 0, sizeof(cts));
+        cts.format = WGPUTextureFormat_RGBA8Unorm;
+        cts.blend = &bs;
+        cts.writeMask = WGPUColorWriteMask_All;
+
+        WGPUFragmentState fs;
+        memset(&fs, 0, sizeof(fs));
+        fs.module = g_m3d_shader;
+        fs.entryPoint = sv("fs_main");
+        fs.targetCount = 1;
+        fs.targets = &cts;
+
+        WGPUDepthStencilState dss;
+        memset(&dss, 0, sizeof(dss));
+        dss.format = WGPUTextureFormat_Depth32Float;
+        dss.depthWriteEnabled = WGPUOptionalBool_True;
+        dss.depthCompare = WGPUCompareFunction_Less;
+        dss.stencilReadMask = 0xFFFFFFFFu;
+        dss.stencilWriteMask = 0xFFFFFFFFu;
+
+        WGPURenderPipelineDescriptor rpd;
+        memset(&rpd, 0, sizeof(rpd));
+        rpd.label = sv("eris_wgpu_mesh3d_pipe");
+        rpd.layout = g_m3d_pl;
+        rpd.vertex.module = g_m3d_shader;
+        rpd.vertex.entryPoint = sv("vs_main");
+        rpd.vertex.bufferCount = 1;
+        rpd.vertex.buffers = &vbl;
+        rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        rpd.primitive.cullMode = WGPUCullMode_None;
+        rpd.depthStencil = &dss;
+        rpd.multisample.count = 1;
+        rpd.multisample.mask = 0xFFFFFFFFu;
+        rpd.fragment = &fs;
+        g_m3d_pipe = wgpuDeviceCreateRenderPipeline(g_device, &rpd);
+    }
+
+    WGPUPopErrorScopeCallbackInfo pcb;
+    memset(&pcb, 0, sizeof(pcb));
+    pcb.mode = WGPUCallbackMode_AllowSpontaneous;
+    pcb.callback = on_error_scope;
+    pcb.userdata1 = &es;
+    wgpuDevicePopErrorScope(g_device, pcb);
+    wgpuDevicePoll(g_device, true, NULL);
+
+    if ((es.done && es.type != WGPUErrorType_NoError) || !g_m3d_pipe) {
+        if (g_m3d_pipe) { wgpuRenderPipelineRelease(g_m3d_pipe); g_m3d_pipe = NULL; }
+        if (g_m3d_bg) { wgpuBindGroupRelease(g_m3d_bg); g_m3d_bg = NULL; }
+        if (g_m3d_ubuf) { wgpuBufferRelease(g_m3d_ubuf); g_m3d_ubuf = NULL; }
+        if (g_m3d_pl) { wgpuPipelineLayoutRelease(g_m3d_pl); g_m3d_pl = NULL; }
+        if (g_m3d_bgl) { wgpuBindGroupLayoutRelease(g_m3d_bgl); g_m3d_bgl = NULL; }
+        if (g_m3d_shader) { wgpuShaderModuleRelease(g_m3d_shader); g_m3d_shader = NULL; }
+        return 0;
+    }
+    return 1;
+}
+
+void eris_wgpu_mesh3d_begin(void) {
+    g_m3d_stage_vcount = 0;
+    g_m3d_stage_icount = 0;
+}
+
+void eris_wgpu_mesh3d_vertex(double x, double y, double z, double r, double g, double b) {
+    if (g_m3d_stage_vcount >= g_m3d_stage_vcap) {
+        uint32_t ncap = g_m3d_stage_vcap == 0 ? 256u : g_m3d_stage_vcap * 2u;
+        float *nv = (float *)realloc(g_m3d_stage_verts, (size_t)ncap * 6u * sizeof(float));
+        if (!nv) return;
+        g_m3d_stage_verts = nv;
+        g_m3d_stage_vcap = ncap;
+    }
+    float *v = g_m3d_stage_verts + (size_t)g_m3d_stage_vcount * 6u;
+    v[0] = (float)x; v[1] = (float)y; v[2] = (float)z;
+    v[3] = (float)r; v[4] = (float)g; v[5] = (float)b;
+    g_m3d_stage_vcount++;
+}
+
+void eris_wgpu_mesh3d_index(int32_t index) {
+    if (index < 0) return;
+    if (g_m3d_stage_icount >= g_m3d_stage_icap) {
+        uint32_t ncap = g_m3d_stage_icap == 0 ? 384u : g_m3d_stage_icap * 2u;
+        uint32_t *ni = (uint32_t *)realloc(g_m3d_stage_idx, (size_t)ncap * sizeof(uint32_t));
+        if (!ni) return;
+        g_m3d_stage_idx = ni;
+        g_m3d_stage_icap = ncap;
+    }
+    g_m3d_stage_idx[g_m3d_stage_icount++] = (uint32_t)index;
+}
+
+int32_t eris_wgpu_mesh3d_commit(void) {
+    if (!g_device) return -1;
+    if (g_m3d_stage_vcount == 0 || g_m3d_stage_icount == 0) return -2;
+    int32_t slot = -1;
+    for (int32_t i = 0; i < g_mesh3d_cap; i++) {
+        if (!g_meshes3d[i].in_use) { slot = i; break; }
+    }
+    if (slot < 0) {
+        int32_t old_cap = g_mesh3d_cap;
+        if (!ensure_mesh3d_cap(old_cap == 0 ? ERIS_WGPU_INIT_MESHES3D : old_cap * 2)) return -3;
+        slot = old_cap;
+    }
+    WGPUBufferDescriptor bd;
+    memset(&bd, 0, sizeof(bd));
+    bd.label = sv("eris_wgpu_mesh3d_vbuf");
+    bd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
+    bd.size = (uint64_t)g_m3d_stage_vcount * 6u * sizeof(float);
+    WGPUBuffer vbuf = wgpuDeviceCreateBuffer(g_device, &bd);
+    if (!vbuf) return -4;
+    wgpuQueueWriteBuffer(g_queue, vbuf, 0, g_m3d_stage_verts, (size_t)bd.size);
+
+    memset(&bd, 0, sizeof(bd));
+    bd.label = sv("eris_wgpu_mesh3d_ibuf");
+    bd.usage = WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst;
+    bd.size = (uint64_t)g_m3d_stage_icount * sizeof(uint32_t);
+    WGPUBuffer ibuf = wgpuDeviceCreateBuffer(g_device, &bd);
+    if (!ibuf) { wgpuBufferRelease(vbuf); return -5; }
+    wgpuQueueWriteBuffer(g_queue, ibuf, 0, g_m3d_stage_idx, (size_t)bd.size);
+
+    ErisWgpuMesh3d *m = &g_meshes3d[slot];
+    memset(m, 0, sizeof(*m));
+    m->in_use = 1;
+    m->vbuf = vbuf;
+    m->ibuf = ibuf;
+    m->vcount = g_m3d_stage_vcount;
+    m->icount = g_m3d_stage_icount;
+    return slot + 1;
+}
+
+void eris_wgpu_mesh3d_destroy(int32_t id) {
+    ErisWgpuMesh3d *m = get_mesh3d(id);
+    if (!m) return;
+    if (m->vbuf) wgpuBufferRelease(m->vbuf);
+    if (m->ibuf) wgpuBufferRelease(m->ibuf);
+    memset(m, 0, sizeof(*m));
+}
+
+int32_t eris_wgpu_mesh3d_index_count(int32_t id) {
+    ErisWgpuMesh3d *m = get_mesh3d(id);
+    return m ? (int32_t)m->icount : 0;
+}
+
+void eris_wgpu_mesh3d_set_mvp_row(int32_t row, double c0, double c1, double c2, double c3) {
+    if (row < 0 || row > 3) return;
+    g_m3d_mvp[row * 4 + 0] = (float)c0;
+    g_m3d_mvp[row * 4 + 1] = (float)c1;
+    g_m3d_mvp[row * 4 + 2] = (float)c2;
+    g_m3d_mvp[row * 4 + 3] = (float)c3;
+}
+
+int32_t eris_wgpu_mesh3d_render(int32_t mesh_id, int32_t target_id, int32_t clear,
+                                 double r, double g, double b, double a) {
+    ErisWgpuMesh3d *m = get_mesh3d(mesh_id);
+    ErisWgpuImage *dst = get_img(target_id);
+    if (!m || !dst || !g_device) return -1;
+    eris_wgpu_flush();
+    if (!ensure_m3d_pipeline()) return -2;
+    if (!clear && dst->dirty) eris_wgpu_image_upload(target_id);
+
+    /* Transpose the staged row-major MVP into WGSL column-major order. */
+    float uni[16];
+    for (int row = 0; row < 4; row++) {
+        for (int col = 0; col < 4; col++) {
+            uni[col * 4 + row] = g_m3d_mvp[row * 4 + col];
+        }
+    }
+    wgpuQueueWriteBuffer(g_queue, g_m3d_ubuf, 0, uni, sizeof(uni));
+
+    /* The depth buffer is cached per target image and persists across
+     * render calls, so a scene composed of several meshes resolves by
+     * depth. It is (re)cleared when clear != 0 or when no valid depth
+     * exists yet for this target. */
+    if (!dst->depth_tex) {
+        WGPUTextureDescriptor td;
+        memset(&td, 0, sizeof(td));
+        td.label = sv("eris_wgpu_mesh3d_depth");
+        td.usage = WGPUTextureUsage_RenderAttachment;
+        td.dimension = WGPUTextureDimension_2D;
+        td.size.width = (uint32_t)dst->width;
+        td.size.height = (uint32_t)dst->height;
+        td.size.depthOrArrayLayers = 1;
+        td.format = WGPUTextureFormat_Depth32Float;
+        td.mipLevelCount = 1;
+        td.sampleCount = 1;
+        dst->depth_tex = wgpuDeviceCreateTexture(g_device, &td);
+        if (!dst->depth_tex) return -3;
+        dst->depth_view = wgpuTextureCreateView(dst->depth_tex, NULL);
+        if (!dst->depth_view) {
+            wgpuTextureRelease(dst->depth_tex);
+            dst->depth_tex = NULL;
+            return -4;
+        }
+        dst->depth_valid = 0;
+    }
+    const int clear_depth = clear || !dst->depth_valid;
+
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, NULL);
+    WGPURenderPassColorAttachment ca;
+    memset(&ca, 0, sizeof(ca));
+    ca.view = dst->view;
+    ca.loadOp = clear ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    ca.storeOp = WGPUStoreOp_Store;
+    ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+    ca.clearValue.r = r;
+    ca.clearValue.g = g;
+    ca.clearValue.b = b;
+    ca.clearValue.a = a;
+    WGPURenderPassDepthStencilAttachment dsa;
+    memset(&dsa, 0, sizeof(dsa));
+    dsa.view = dst->depth_view;
+    dsa.depthLoadOp = clear_depth ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    dsa.depthStoreOp = WGPUStoreOp_Store;
+    dsa.depthClearValue = 1.0f;
+    WGPURenderPassDescriptor rpd;
+    memset(&rpd, 0, sizeof(rpd));
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &ca;
+    rpd.depthStencilAttachment = &dsa;
+
+    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(pass, g_m3d_pipe);
+    wgpuRenderPassEncoderSetBindGroup(pass, 0, g_m3d_bg, 0, NULL);
+    wgpuRenderPassEncoderSetVertexBuffer(pass, 0, m->vbuf, 0, (uint64_t)m->vcount * 6u * sizeof(float));
+    wgpuRenderPassEncoderSetIndexBuffer(pass, m->ibuf, WGPUIndexFormat_Uint32, 0, (uint64_t)m->icount * sizeof(uint32_t));
+    wgpuRenderPassEncoderDrawIndexed(pass, m->icount, 1, 0, 0, 0);
+    g_draw_call_count++;
+    wgpuRenderPassEncoderEnd(pass);
+    wgpuRenderPassEncoderRelease(pass);
+
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, NULL);
+    wgpuCommandEncoderRelease(enc);
+    wgpuQueueSubmit(g_queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+
+    dst->depth_valid = 1;
+    dst->dirty = 0;
     return 0;
 }
 
