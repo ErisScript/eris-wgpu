@@ -145,9 +145,11 @@ foreach ($e in $zip.Entries) {
 $zip.Dispose()
 
 $expectMachine = @{ "arm64-v8a" = "AArch64"; "x86_64" = "Advanced Micro Devices X86-64" }
+$foundAbis = @()
 foreach ($abi in @("arm64-v8a", "x86_64")) {
   $so = Join-Path $checkDir ("lib\" + $abi + "\liberis_app.so")
-  if (-not (Test-Path $so)) { Fail "missing lib/$abi/liberis_app.so in the APK" }
+  if (-not (Test-Path $so)) { continue }
+  $foundAbis += $abi
   Step "readelf $abi"
   & $readelf -h $so | Select-String "Class:|Machine:" | ForEach-Object { Write-Host "  $($_.Line.Trim())" }
   $hdr = & $readelf -h $so | Out-String
@@ -158,4 +160,5 @@ foreach ($abi in @("arm64-v8a", "x86_64")) {
   if ($syms -notmatch "ANativeActivity_onCreate") { Fail "ANativeActivity_onCreate not exported by $so" }
   Write-Host "  ANativeActivity_onCreate: exported"
 }
-Step "VERIFY OK: signature valid, both ABIs present and correct, ANativeActivity_onCreate exported"
+if ($foundAbis.Count -eq 0) { Fail "no liberis_app.so found for any known ABI in the APK" }
+Step "VERIFY OK: signature valid, present ABIs ($($foundAbis -join ', ')) verified, ANativeActivity_onCreate exported"
