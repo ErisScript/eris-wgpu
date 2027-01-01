@@ -4012,7 +4012,13 @@ static void android_detach_window(void) {
         g_android_window = NULL;
     }
 }
-
+/* Synchronous detach hook for the Android glue's APP_CMD_TERM_WINDOW handler.
+ * Must be called before onAppCmd returns so the wgpu surface is unconfigured
+ * and released before the framework tears down the ANativeWindow /
+ * BLASTBufferQueue (Issue #8). Safe to call multiple times (idempotent). */
+void eris_wgpu_android_on_term_window(void) {
+    android_detach_window();
+}
 /* Reconcile the attached surface with the bridge's current window: attach on
  * arrival, detach on removal, reconfigure (plus a resize event) on resize. */
 static void android_reconcile_window(void) {
