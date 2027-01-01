@@ -3964,12 +3964,21 @@ int32_t eris_wgpu_window_height(void) {
  * resolve to NULL and window_open reports -2 (no surface ever attaches)
  * instead of failing the link. */
 #include <android/native_window.h>
+#include <time.h>
 
 extern void *eris_android_native_window(void) __attribute__((weak));
 extern void eris_android_pump_events(void) __attribute__((weak));
 extern int eris_android_destroy_requested(void) __attribute__((weak));
 
 static ANativeWindow *g_android_window = NULL; /* acquired ref of the attached window */
+
+/* Last window size reported to the app via a resize event. Resize events
+ * are reported from eris_wgpu_window_poll (see there), not at attach
+ * time, so this starts at 0x0: the first poll after a surface attaches
+ * always reports the real size. Reset on detach so a re-attach reports
+ * again. */
+static int32_t g_android_reported_w = 0;
+static int32_t g_android_reported_h = 0;
 
 int32_t eris_wgpu_surface_attach_android_window(void *native_window, int32_t width, int32_t height) {
     if (!native_window) return -1;
@@ -3996,6 +4005,8 @@ int32_t eris_wgpu_surface_attach_android_window(void *native_window, int32_t wid
 /* Drop the swapchain and the acquired ANativeWindow reference, if any. */
 static void android_detach_window(void) {
     release_surface_resources();
+    g_android_reported_w = 0;
+    g_android_reported_h = 0;
     if (g_android_window) {
         ANativeWindow_release(g_android_window);
         g_android_window = NULL;
@@ -4017,7 +4028,10 @@ static void android_reconcile_window(void) {
             if (h <= 0) h = 1;
             if (eris_wgpu_surface_attach_android_window(cur, w, h) == 0) {
                 g_android_window = win;
-                push_win_event(7, w, h);
+                /* No resize event here: window_poll reports the size
+                 * (see there). A push at this point, from inside
+                 * window_open's wait loop, is wiped by the app's first
+                 * poll before it is ever read. */
             } else {
                 ANativeWindow_release(win);
             }
@@ -4028,7 +4042,7 @@ static void android_reconcile_window(void) {
         int32_t w = ANativeWindow_getWidth(g_android_window);
         int32_t h = ANativeWindow_getHeight(g_android_window);
         if (w > 0 && h > 0 && (w != g_win_w || h != g_win_h)) {
-            if (configure_surface(w, h)) push_win_event(7, w, h);
+            configure_surface(w, h); /* window_poll reports the new size */
         }
     }
 }
@@ -4042,8 +4056,39 @@ int32_t eris_wgpu_window_open(const char *title, int32_t width, int32_t height, 
     if (!eris_android_native_window) return -2; /* runtime bridge predates the contract */
     g_win_open = 1;
     g_event_count = 0;
-    if (eris_android_pump_events) eris_android_pump_events();
-    android_reconcile_window();
+    /* The Activity delivers its ANativeWindow asynchronously via
+     * APP_CMD_INIT_WINDOW, unlike the desktop backends where the window
+     * exists by the time open returns. Pump the glue looper until the
+     * first window arrives and the surface is attached, so the caller
+     * can draw from the very first frame; without this wait a caller
+     * polling in a tight loop burns through its whole frame budget
+     * before the window is ever delivered (measured on device: init
+     * completes, open returns "surface pending", and the demo's main
+     * exits ~70 ms later without a single frame). Bail out if the
+     * activity is finishing, or after a generous timeout. */
+    {
+        int waited_ms = 0;
+        while (!g_surface) {
+            if (eris_android_destroy_requested && eris_android_destroy_requested()) {
+                g_win_open = 0;
+                return -4;
+            }
+            if (eris_android_pump_events) eris_android_pump_events();
+            android_reconcile_window();
+            if (g_surface) break;
+            if (waited_ms >= 30000) {
+                g_win_open = 0;
+                return -5;
+            }
+            {
+                struct timespec ts;
+                ts.tv_sec = 0;
+                ts.tv_nsec = 5 * 1000 * 1000; /* 5 ms */
+                nanosleep(&ts, 0);
+            }
+            waited_ms += 5;
+        }
+    }
     return 0;
 }
 
@@ -4070,6 +4115,23 @@ int32_t eris_wgpu_window_poll(void) {
         return 0;
     }
     android_reconcile_window();
+    /* Report the window size to the app from here, after the queue reset
+     * above: whenever the configured size has not been reported yet,
+     * emit the resize event now, where the app is about to read it.
+     * Pushing the event at attach time (inside window_open's wait loop)
+     * never reached the app: open returned with the event queued, and
+     * the reset at the head of the app's first poll wiped it before it
+     * was read — and since the size never changed again, no second
+     * event ever came. Measured on device: the demo's frame texture
+     * stayed at its initial 800x480 while the surface was 1096x2560,
+     * so content laid out in surface coordinates (its circle, centered
+     * below y=768) was clipped by the 480px-tall texture on every
+     * frame and the presented frames were pixel-identical. */
+    if (g_surface && (g_win_w != g_android_reported_w || g_win_h != g_android_reported_h)) {
+        push_win_event(7, g_win_w, g_win_h);
+        g_android_reported_w = g_win_w;
+        g_android_reported_h = g_win_h;
+    }
     return g_win_open;
 }
 
