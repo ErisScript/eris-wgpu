@@ -16,6 +16,7 @@ Reusable **`wgpu-native` (WebGPU)** 2D GPU rendering library for [ErisScript](ht
 - **Compute Shaders (v0.5.0)** — Typed GPU storage buffers (`f32`/`u32`) with CPU staging (`set*`/`upload`/`download`/`get*`), WGSL compute kernels via `newComputeShaderF32`/`U32` (`fn eris_compute(id)` over `eris_data0`/`eris_data1`), and synchronous readback — verified numerically on real GPUs up to 100,000-element dispatches.
 - **3D Meshes (v0.6.0, Roadmap #33 slice 1)** — Indexed triangle meshes with per-vertex colors and a per-draw MVP uniform, rendered into any surface with a Depth32Float depth buffer (Less compare — nearer fragments win regardless of draw order), row-major `mat4*` helpers (perspective / rotate / translate / scale), and a per-face-colored cube builder — verified pixel-exactly on a real GPU, including a depth-order proof.
 - **Textured + Lit 3D Meshes (v0.7.0, Roadmap #33 slice 2)** — An extended vertex format (position + color + uv + normal) with a second pipeline: any `Surface` can be bound as a mesh texture (Nearest/Linear), and a staged directional light shades fragments by `texel * vcolor * (ambient + diffuse * max(dot(N, L), 0))` — verified pixel-exactly on a real GPU (four-quadrant texture mapping, perpendicular/back-facing clamps, a 45° dot-product check, lit depth composition).
+- **Android Surface Support (v0.8.0)** — The standard window API (`wgpuWindowOpen` / `wgpuWindowPoll` / `wgpuWindowPresent`) presents on Android: the native layer creates the swapchain from the Activity's `ANativeWindow` (acquired through the ErisScript runtime bridge), follows window create/resize/destroy across the Activity lifecycle, and reports resizes as ordinary resize events. Apps need **no Android-specific code** — build per-ABI bridge archives with `native/build-android.ps1` / `.sh` (wgpu-native is linked statically) and package with `eris build --target android-apk` (see `examples/android_window.ers` and `scripts/package-android-example.ps1` / `.sh`). On-device rendering verification is still pending (no emulator/device available); build, static link, APK packaging and signing are verified.
 - **Batched WGSL Vector SDF & Bitmap Text** — Rounded rectangles, borders, circles, stroked rings, capsule anti-aliased lines, and bitmap text with strict painter Z-order flushing.
 - **Safe ErisScript API** — Consumers never need `unsafe` blocks or direct C header bindings.
 
@@ -106,7 +107,7 @@ wgpuShutdown();
 
 | Symbol | Value | Description |
 | --- | --- | --- |
-| `ERIS_WGPU_VERSION` | `"0.6.0"` | ライブラリバージョン文字列 |
+| `ERIS_WGPU_VERSION` | `"0.8.0"` | ライブラリバージョン文字列 |
 | `WGPU_BLEND_SOURCE_OVER` | `0` | 通常のアルファ合成 |
 | `WGPU_BLEND_COPY` | `1` | コピー（上書き） |
 | `WGPU_BLEND_LIGHTER` | `2` | 加算合成 |

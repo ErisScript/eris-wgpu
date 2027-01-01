@@ -276,6 +276,15 @@ int32_t eris_wgpu_window_present(int32_t src_id);
 int32_t eris_wgpu_surface_attach_metal_layer(void *metal_layer, int32_t width, int32_t height);
 #endif
 
+#ifdef __ANDROID__
+/* Attach an external ANativeWindow (passed as void *, mirroring the Metal
+ * layer attach) to eris-wgpu's swapchain surface on Android. The standard
+ * window API (open/poll/present) acquires the Activity's window on its own
+ * through the ErisScript runtime bridge; this entry point is for hosts with
+ * a custom glue that already holds the ANativeWindow. */
+int32_t eris_wgpu_surface_attach_android_window(void *native_window, int32_t width, int32_t height);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

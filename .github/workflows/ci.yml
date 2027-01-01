@@ -80,6 +80,35 @@ jobs:
           chmod +x native/build.sh
           bash native/build.sh "$RUNNER_TEMP/liberis_wgpu_check.a"
 
+  build-native-android:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26d
+          add-to-path: false
+
+      - name: Build Android bridge archives (both ABIs, -Wall -Wextra -Werror)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          chmod +x native/build-android.sh
+          bash native/build-android.sh
+          ls -l prebuilt/android-arm64-v8a/ prebuilt/android-x86_64/
+
+      - name: Upload Android prebuilt archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-android
+          path: |
+            prebuilt/android-arm64-v8a/liberis_wgpu.a
+            prebuilt/android-x86_64/liberis_wgpu.a
+
   build-native-windows:
     runs-on: windows-latest
     steps:
