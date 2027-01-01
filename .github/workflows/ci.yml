@@ -48,6 +48,15 @@ jobs:
             -o "$RUNNER_TEMP/test_wgpu"
           LD_LIBRARY_PATH="$WGPU_NATIVE_DIR/lib" "$RUNNER_TEMP/test_wgpu"
 
+      - name: Test compute API linking directly against prebuilt liberis_wgpu.a (no C compile)
+        run: |
+          "$ERIS_BIN" build "$GITHUB_WORKSPACE/tests/test_compute.ers" --release \
+            -I "$GITHUB_WORKSPACE/native" -I "$GITHUB_WORKSPACE/native/vendor" \
+            -L "$WGPU_NATIVE_DIR/lib" -L "$GITHUB_WORKSPACE/prebuilt/linux-x86_64" \
+            --link eris_wgpu --link wgpu_native \
+            -o "$RUNNER_TEMP/test_compute"
+          LD_LIBRARY_PATH="$WGPU_NATIVE_DIR/lib" "$RUNNER_TEMP/test_compute"
+
       - name: Verify native/build.sh compiles cleanly against vendored headers (-Wall -Wextra -Werror)
         run: |
           chmod +x native/build.sh

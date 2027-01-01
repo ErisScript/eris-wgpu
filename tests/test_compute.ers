@@ -1,0 +1,163 @@
+// Tests for the eris-wgpu Compute Shader API (Roadmap #34) — typed GPU
+// storage buffers with CPU staging, WGSL compute dispatch, synchronous
+// readback, verified numerically against CPU results on the real GPU.
+// Covers: f32 two-buffer kernel, u32 kernel, in-place single-buffer kernel,
+// a 100,000-element dispatch (the roadmap's particle-scale condition), and
+// WGSL validation error reporting.
+
+import {
+  ERIS_WGPU_VERSION,
+  wgpuInit, wgpuShutdown, wgpuIsInitialized, wgpuAdapterInfo, wgpuLastError,
+  wgpuComputeWorkgroups, wgpuBufferCreateF32, wgpuBufferCreateU32,
+  WGPU_BUFFER_F32, WGPU_BUFFER_U32,
+  ComputeBuffer, ComputeShader,
+  newComputeBufferF32, newComputeBufferU32,
+  newComputeShaderF32, newComputeShaderU32,
+} from "../src/lib.ers";
+
+let passed: int = 0;
+
+function assertTrue(cond: bool, msg: string): void {
+  if (!cond) {
+    throw new Error(`ASSERT FAIL: ${msg}`);
+  }
+  passed = passed + 1;
+}
+
+function assertEqInt(actual: int, expected: int, msg: string): void {
+  if (actual !== expected) {
+    throw new Error(`ASSERT FAIL: ${msg} (got ${actual}, expected ${expected})`);
+  }
+  passed = passed + 1;
+}
+
+console.log(`eris-wgpu compute test suite v${ERIS_WGPU_VERSION}`);
+wgpuInit();
+assertTrue(wgpuIsInitialized(), "wgpu initialized");
+const adapter = wgpuAdapterInfo();
+console.log("adapter:", adapter);
+assertTrue(adapter.length > 0, "adapter name non-empty");
+assertEqInt(wgpuComputeWorkgroups(1000), 16, "workgroups for 1000 elements");
+assertEqInt(wgpuComputeWorkgroups(64), 1, "workgroups for 64 elements");
+assertEqInt(wgpuComputeWorkgroups(65), 2, "workgroups for 65 elements");
+
+// --- 1) f32 two-buffer kernel: out[i] = in[i] * 2 + 1, N = 1000 ---
+// N is not a multiple of the 64-wide workgroup, so the kernel's
+// arrayLength bounds check is exercised. All values are dyadic rationals,
+// exact in f32, so results must match the CPU bit-for-bit.
+const n1: int = 1000;
+const vals1: float64[] = [];
+for (let i = 0; i < n1; i++) {
+  vals1.push((i % 64) * 0.5 - 8.0);
+}
+const inF = newComputeBufferF32(vals1);
+const outF = new ComputeBuffer(wgpuBufferCreateF32(n1), n1, WGPU_BUFFER_F32);
+assertEqInt(outF.count, n1, "f32 out buffer count");
+const csF = newComputeShaderF32(
+  "fn eris_compute(id: u32) {\n" +
+  "  if (id >= arrayLength(&eris_data0)) { return; }\n" +
+  "  eris_data1[id] = eris_data0[id] * 2.0 + 1.0;\n" +
+  "}\n"
+);
+csF.dispatch2(inF, outF, wgpuComputeWorkgroups(n1));
+outF.download();
+let bad1: int = 0;
+for (let i = 0; i < n1; i++) {
+  const expected = ((i % 64) * 0.5 - 8.0) * 2.0 + 1.0;
+  if (outF.getF32(i) !== expected) { bad1 = bad1 + 1; }
+}
+assertEqInt(bad1, 0, "f32 kernel out = in*2+1 for 1000 elements");
+assertTrue(outF.getF32(0) === -15.0 && outF.getF32(63) === 48.0, "f32 kernel spot values");
+
+// --- 2) u32 kernel: out[i] = in[i] * 5 + 2, N = 257 ---
+const n2: int = 257;
+const vals2: int[] = [];
+for (let i = 0; i < n2; i++) {
+  vals2.push(i * 3 + 1);
+}
+const inU = newComputeBufferU32(vals2);
+const outU = new ComputeBuffer(wgpuBufferCreateU32(n2), n2, WGPU_BUFFER_U32);
+const csU = newComputeShaderU32(
+  "fn eris_compute(id: u32) {\n" +
+  "  if (id >= arrayLength(&eris_data0)) { return; }\n" +
+  "  eris_data1[id] = eris_data0[id] * 5u + 2u;\n" +
+  "}\n"
+);
+csU.dispatch2(inU, outU, wgpuComputeWorkgroups(n2));
+outU.download();
+let bad2: int = 0;
+for (let i = 0; i < n2; i++) {
+  if (outU.getU32(i) !== (i * 3 + 1) * 5 + 2) { bad2 = bad2 + 1; }
+}
+assertEqInt(bad2, 0, "u32 kernel out = in*5+2 for 257 elements");
+
+// --- 3) in-place single-buffer kernel: a[i] = a[i] + 1, N = 128 ---
+const n3: int = 128;
+const vals3: float64[] = [];
+for (let i = 0; i < n3; i++) {
+  vals3.push(i * 0.25);
+}
+const inPlace = newComputeBufferF32(vals3);
+const csInPlace = newComputeShaderF32(
+  "fn eris_compute(id: u32) {\n" +
+  "  if (id >= arrayLength(&eris_data0)) { return; }\n" +
+  "  eris_data0[id] = eris_data0[id] + 1.0;\n" +
+  "}\n"
+);
+csInPlace.dispatch1(inPlace, wgpuComputeWorkgroups(n3));
+inPlace.download();
+let bad3: int = 0;
+for (let i = 0; i < n3; i++) {
+  if (inPlace.getF32(i) !== i * 0.25 + 1.0) { bad3 = bad3 + 1; }
+}
+assertEqInt(bad3, 0, "in-place kernel a = a+1 for 128 elements");
+
+// --- 4) 100,000-element dispatch (roadmap particle scale) ---
+// in[i] = (i % 128) * 0.25, out = in * 4 = i % 128, exact in f32.
+const n4: int = 100000;
+const vals4: float64[] = [];
+for (let i = 0; i < n4; i++) {
+  vals4.push((i % 128) * 0.25);
+}
+const bigIn = newComputeBufferF32(vals4);
+const bigOut = new ComputeBuffer(wgpuBufferCreateF32(n4), n4, WGPU_BUFFER_F32);
+const csBig = newComputeShaderF32(
+  "fn eris_compute(id: u32) {\n" +
+  "  if (id >= arrayLength(&eris_data0)) { return; }\n" +
+  "  eris_data1[id] = eris_data0[id] * 4.0;\n" +
+  "}\n"
+);
+csBig.dispatch2(bigIn, bigOut, wgpuComputeWorkgroups(n4));
+bigOut.download();
+let bad4: int = 0;
+for (let i = 0; i < n4; i++) {
+  if (bigOut.getF32(i) !== (i % 128) * 1.0) { bad4 = bad4 + 1; }
+}
+assertEqInt(bad4, 0, "100k-element kernel out = in*4");
+assertTrue(bigOut.getF32(99999) === 31.0, "100k kernel last element value");
+
+// --- 5) invalid WGSL body is rejected with a validation error ---
+let threwCompute = false;
+try {
+  const bad = newComputeShaderF32("fn eris_compute(id: u32) { eris_data0[id] = ; }\n");
+  bad.dispose();
+} catch (e) {
+  threwCompute = true;
+}
+assertTrue(threwCompute, "invalid compute WGSL throws Error");
+assertTrue(wgpuLastError().length > 0, "compute validation error reported via wgpuLastError");
+
+inF.dispose();
+outF.dispose();
+csF.dispose();
+inU.dispose();
+outU.dispose();
+csU.dispose();
+inPlace.dispose();
+csInPlace.dispose();
+bigIn.dispose();
+bigOut.dispose();
+csBig.dispose();
+wgpuShutdown();
+assertTrue(!wgpuIsInitialized(), "wgpu shut down");
+console.log(`ALL OK (${passed} assertions)`);

@@ -598,6 +598,12 @@ export async function createErisWgpuRuntime(options = {}) {
   let nextShaderId = 1;
   const shaders = new Map();
 
+  // Shared compute buffer & pipeline registries (Roadmap #34)
+  let nextCBufferId = 1;
+  const cbuffers = new Map();
+  let nextComputeId = 1;
+  const computes = new Map();
+
   // Shared triangle builder
   let triVerts = []; // flat floats: dstX, dstY, srcX, srcY, r, g, b, a
   let triIndices = [];
@@ -792,6 +798,51 @@ export async function createErisWgpuRuntime(options = {}) {
       });
     }
     return cache[bm];
+  }
+
+  const COMPUTE_PREFIX_F32 =
+    "@group(0) @binding(0) var<storage, read_write> eris_data0: array<f32>;\n" +
+    "@group(0) @binding(1) var<storage, read_write> eris_data1: array<f32>;\n";
+  const COMPUTE_PREFIX_U32 =
+    "@group(0) @binding(0) var<storage, read_write> eris_data0: array<u32>;\n" +
+    "@group(0) @binding(1) var<storage, read_write> eris_data1: array<u32>;\n";
+  const COMPUTE_SUFFIX =
+    "\n@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n" +
+    "  eris_compute(gid.x);\n" +
+    "}\n";
+
+  function erisComputeCreate(wgslPtr, elemKind) {
+    const body = readCStr(wgslPtr);
+    if (!body || !body.includes("fn eris_compute")) {
+      setLastError("WGSL compute body must define fn eris_compute(id: u32)");
+      return -1;
+    }
+    if (backend !== "webgpu" || !gpuDevice) {
+      setLastError("compute shaders are not supported on the software (Canvas2D) backend");
+      return -6;
+    }
+    const full = (elemKind === 1 ? COMPUTE_PREFIX_U32 : COMPUTE_PREFIX_F32) + body + COMPUTE_SUFFIX;
+    const id = nextComputeId++;
+    const cp = { id, body, module: null, bgl: null, pl: null, pipe: null };
+    gpuDevice.pushErrorScope("validation");
+    cp.module = gpuDevice.createShaderModule({ code: full });
+    cp.bgl = gpuDevice.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+      ],
+    });
+    cp.pl = gpuDevice.createPipelineLayout({ bindGroupLayouts: [cp.bgl] });
+    cp.pipe = gpuDevice.createComputePipeline({
+      layout: cp.pl,
+      compute: { module: cp.module, entryPoint: "main" },
+    });
+    gpuDevice.popErrorScope().then((err) => {
+      if (err) setLastError(err.message);
+    });
+    computes.set(id, cp);
+    setLastError("");
+    return id;
   }
 
   function uploadImageGpu(img) {
@@ -1247,7 +1298,7 @@ export async function createErisWgpuRuntime(options = {}) {
     }
   }
 
-  // All 51 eris_wgpu_* imports matching native/eris_wgpu.h
+  // All 64 eris_wgpu_* imports matching native/eris_wgpu.h
   const imports = {
     eris_wgpu_init() {
       if (initialized) return 0;
@@ -1264,6 +1315,11 @@ export async function createErisWgpuRuntime(options = {}) {
       }
       images.clear();
       shaders.clear();
+      for (const cb of cbuffers.values()) {
+        cb.gpuBuf?.destroy?.();
+      }
+      cbuffers.clear();
+      computes.clear();
       if (cleanupListeners) { cleanupListeners(); cleanupListeners = null; }
       initialized = false;
     },
@@ -1648,6 +1704,128 @@ export async function createErisWgpuRuntime(options = {}) {
     eris_wgpu_read_u8(idx) {
       if (idx < 0 || idx >= readBuf.length) return 0;
       return readBuf[idx];
+    },
+
+    // ---- Compute Shader API (Roadmap #34) ----
+    // Mirrors the native bridge: CPU staging (set/get/upload), group(0)
+    // eris_data0/eris_data1 storage bindings, @workgroup_size(64) wrapper.
+    // Web difference: buffer readback is asynchronous in WebGPU, so
+    // eris_wgpu_cbuffer_download starts a map and staging reflects the
+    // results once it resolves (native blocks instead). The software
+    // (Canvas2D) backend has no WGSL engine: compute creation fails loudly.
+    eris_wgpu_cbuffer_create(count, elemKind) {
+      if (count <= 0 || count > (1 << 28) || (elemKind !== 0 && elemKind !== 1)) return -2;
+      const id = nextCBufferId++;
+      const stage = new Uint32Array(count);
+      const cb = {
+        id, count, kind: elemKind, stage,
+        f32: new Float32Array(stage.buffer),
+        dirty: false, gpuBuf: null,
+      };
+      if (backend === "webgpu" && gpuDevice) {
+        cb.gpuBuf = gpuDevice.createBuffer({
+          size: count * 4,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+        });
+      }
+      cbuffers.set(id, cb);
+      return id;
+    },
+    eris_wgpu_cbuffer_destroy(id) {
+      const cb = cbuffers.get(id);
+      if (!cb) return;
+      cb.gpuBuf?.destroy?.();
+      cbuffers.delete(id);
+    },
+    eris_wgpu_cbuffer_count(id) {
+      const cb = cbuffers.get(id);
+      return cb ? cb.count : 0;
+    },
+    eris_wgpu_cbuffer_set_f32(id, idx, value) {
+      const cb = cbuffers.get(id);
+      if (!cb || idx < 0 || idx >= cb.count) return;
+      cb.f32[idx] = value;
+      cb.dirty = true;
+    },
+    eris_wgpu_cbuffer_get_f32(id, idx) {
+      const cb = cbuffers.get(id);
+      if (!cb || idx < 0 || idx >= cb.count) return 0.0;
+      return cb.f32[idx];
+    },
+    eris_wgpu_cbuffer_set_u32(id, idx, value) {
+      const cb = cbuffers.get(id);
+      if (!cb || idx < 0 || idx >= cb.count) return;
+      cb.stage[idx] = value >>> 0;
+      cb.dirty = true;
+    },
+    eris_wgpu_cbuffer_get_u32(id, idx) {
+      const cb = cbuffers.get(id);
+      if (!cb || idx < 0 || idx >= cb.count) return 0;
+      return cb.stage[idx] | 0;
+    },
+    eris_wgpu_cbuffer_upload(id) {
+      const cb = cbuffers.get(id);
+      if (!cb || !cb.dirty) return;
+      if (backend === "webgpu" && gpuDevice && cb.gpuBuf) {
+        gpuQueue.writeBuffer(cb.gpuBuf, 0, cb.stage);
+      }
+      cb.dirty = false;
+    },
+    eris_wgpu_cbuffer_download(id) {
+      const cb = cbuffers.get(id);
+      if (!cb) return -1;
+      if (backend !== "webgpu" || !gpuDevice || !cb.gpuBuf) return 0; // staging already authoritative
+      const size = cb.count * 4;
+      const rbuf = gpuDevice.createBuffer({
+        size,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      const enc = gpuDevice.createCommandEncoder();
+      enc.copyBufferToBuffer(cb.gpuBuf, 0, rbuf, 0, size);
+      gpuQueue.submit([enc.finish()]);
+      rbuf.mapAsync(GPUMapMode.READ).then(() => {
+        cb.stage.set(new Uint32Array(rbuf.getMappedRange()));
+        rbuf.unmap();
+        rbuf.destroy();
+        cb.dirty = false;
+      }).catch(() => {
+        try { rbuf.destroy(); } catch (e) { /* already gone */ }
+      });
+      return 0;
+    },
+    eris_wgpu_compute_create_f32(wgslPtr) {
+      return erisComputeCreate(wgslPtr, 0);
+    },
+    eris_wgpu_compute_create_u32(wgslPtr) {
+      return erisComputeCreate(wgslPtr, 1);
+    },
+    eris_wgpu_compute_destroy(id) {
+      computes.delete(id);
+    },
+    eris_wgpu_compute_dispatch(computeId, buf0, buf1, workgroupsX) {
+      const cp = computes.get(computeId);
+      const b0 = cbuffers.get(buf0);
+      const b1 = buf1 > 0 ? cbuffers.get(buf1) : b0;
+      if (!cp || !b0 || !b1) return -1;
+      if (workgroupsX <= 0) return -2;
+      if (backend !== "webgpu" || !gpuDevice || !cp.pipe) return -6;
+      imports.eris_wgpu_cbuffer_upload(buf0);
+      if (buf1 > 0 && buf1 !== buf0) imports.eris_wgpu_cbuffer_upload(buf1);
+      const bg = gpuDevice.createBindGroup({
+        layout: cp.bgl,
+        entries: [
+          { binding: 0, resource: { buffer: b0.gpuBuf, offset: 0, size: b0.count * 4 } },
+          { binding: 1, resource: { buffer: b1.gpuBuf, offset: 0, size: b1.count * 4 } },
+        ],
+      });
+      const enc = gpuDevice.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      pass.setPipeline(cp.pipe);
+      pass.setBindGroup(0, bg);
+      pass.dispatchWorkgroups(workgroupsX >>> 0, 1, 1);
+      pass.end();
+      gpuQueue.submit([enc.finish()]);
+      return 0;
     },
 
     eris_wgpu_draw_call_count() {

@@ -53,9 +53,22 @@ import {
   eris_wgpu_window_event_a,
   eris_wgpu_window_event_b,
   eris_wgpu_window_present,
+  eris_wgpu_cbuffer_create,
+  eris_wgpu_cbuffer_destroy,
+  eris_wgpu_cbuffer_count,
+  eris_wgpu_cbuffer_set_f32,
+  eris_wgpu_cbuffer_get_f32,
+  eris_wgpu_cbuffer_set_u32,
+  eris_wgpu_cbuffer_get_u32,
+  eris_wgpu_cbuffer_upload,
+  eris_wgpu_cbuffer_download,
+  eris_wgpu_compute_create_f32,
+  eris_wgpu_compute_create_u32,
+  eris_wgpu_compute_destroy,
+  eris_wgpu_compute_dispatch,
 } from "c:eris_wgpu.h";
 
-export const ERIS_WGPU_VERSION: string = "0.4.0";
+export const ERIS_WGPU_VERSION: string = "0.5.0";
 
 // All 13 Ebiten-compatible Porter-Duff / blend modes
 export const WGPU_BLEND_SOURCE_OVER: int = 0;
@@ -452,6 +465,262 @@ export function wgpuDrawTrianglesShader4(
   unsafe {
     eris_wgpu_draw_triangles_shader4(dstId, shaderId, src0Id, src1Id, src2Id, src3Id, blendMode, filterMode);
   }
+}
+
+// --- Compute Shader API (GPU storage buffers + WGSL compute, Roadmap #34) ---
+// A compute body defines `fn eris_compute(id: u32)`. The bridge supplies
+// @group(0) @binding(0) eris_data0 and @binding(1) eris_data1 as
+// var<storage, read_write> arrays (f32 for the F32 entry points, u32 for U32)
+// plus a @workgroup_size(64) main wrapper; bodies must bounds-check id
+// against arrayLength(&eris_data0) when the element count is not a multiple
+// of the workgroup size. Buffers stage on the CPU like images do: set* writes
+// staging, upload() pushes staging to the GPU, download() blocks until the
+// GPU contents are back in staging, get* reads staging.
+export const WGPU_BUFFER_F32: int = 0;
+export const WGPU_BUFFER_U32: int = 1;
+export const WGPU_COMPUTE_WORKGROUP_SIZE: int = 64;
+
+export function wgpuComputeWorkgroups(count: int): int {
+  if (count <= 0) { return 0; }
+  return (count + WGPU_COMPUTE_WORKGROUP_SIZE - 1) / WGPU_COMPUTE_WORKGROUP_SIZE;
+}
+
+export function wgpuBufferCreate(count: int, elemKind: int): int {
+  wgpuInit();
+  let id = -1;
+  unsafe {
+    id = eris_wgpu_cbuffer_create(count, elemKind) + 0;
+  }
+  if (id <= 0) {
+    throw new Error(`eris_wgpu_cbuffer_create(${count}, ${elemKind}) failed with code ${id}`);
+  }
+  return id;
+}
+
+export function wgpuBufferCreateF32(count: int): int {
+  return wgpuBufferCreate(count, WGPU_BUFFER_F32);
+}
+
+export function wgpuBufferCreateU32(count: int): int {
+  return wgpuBufferCreate(count, WGPU_BUFFER_U32);
+}
+
+export function wgpuBufferDestroy(id: int): void {
+  if (id <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_cbuffer_destroy(id);
+  }
+}
+
+export function wgpuBufferCount(id: int): int {
+  if (id <= 0 || !gInitialized) { return 0; }
+  unsafe {
+    return eris_wgpu_cbuffer_count(id) + 0;
+  }
+}
+
+export function wgpuBufferSetF32(id: int, idx: int, value: float64): void {
+  if (id <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_cbuffer_set_f32(id, idx, value);
+  }
+}
+
+export function wgpuBufferGetF32(id: int, idx: int): float64 {
+  if (id <= 0 || !gInitialized) { return 0.0; }
+  unsafe {
+    return eris_wgpu_cbuffer_get_f32(id, idx) + 0.0;
+  }
+}
+
+export function wgpuBufferSetU32(id: int, idx: int, value: int): void {
+  if (id <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_cbuffer_set_u32(id, idx, value);
+  }
+}
+
+export function wgpuBufferGetU32(id: int, idx: int): int {
+  if (id <= 0 || !gInitialized) { return 0; }
+  unsafe {
+    return eris_wgpu_cbuffer_get_u32(id, idx) + 0;
+  }
+}
+
+export function wgpuBufferUpload(id: int): void {
+  if (id <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_cbuffer_upload(id);
+  }
+}
+
+export function wgpuBufferDownload(id: int): void {
+  if (id <= 0 || !gInitialized) { return; }
+  let rc = 0;
+  unsafe {
+    rc = eris_wgpu_cbuffer_download(id) + 0;
+  }
+  if (rc !== 0) {
+    throw new Error(`eris_wgpu_cbuffer_download(${id}) failed with code ${rc}`);
+  }
+}
+
+export function wgpuComputeCreateF32(wgslBody: string): int {
+  wgpuInit();
+  let id = -1;
+  unsafe {
+    id = eris_wgpu_compute_create_f32(wgslBody) + 0;
+  }
+  if (id <= 0) {
+    const detail = wgpuLastError();
+    if (detail.length > 0) {
+      throw new Error(`eris_wgpu_compute_create_f32 failed with code ${id}: ${detail}`);
+    }
+    throw new Error(`eris_wgpu_compute_create_f32 failed with code ${id}`);
+  }
+  return id;
+}
+
+export function wgpuComputeCreateU32(wgslBody: string): int {
+  wgpuInit();
+  let id = -1;
+  unsafe {
+    id = eris_wgpu_compute_create_u32(wgslBody) + 0;
+  }
+  if (id <= 0) {
+    const detail = wgpuLastError();
+    if (detail.length > 0) {
+      throw new Error(`eris_wgpu_compute_create_u32 failed with code ${id}: ${detail}`);
+    }
+    throw new Error(`eris_wgpu_compute_create_u32 failed with code ${id}`);
+  }
+  return id;
+}
+
+export function wgpuComputeDestroy(id: int): void {
+  if (id <= 0 || !gInitialized) { return; }
+  unsafe {
+    eris_wgpu_compute_destroy(id);
+  }
+}
+
+export function wgpuComputeDispatch(computeId: int, buf0: int, buf1: int, workgroups: int): void {
+  if (computeId <= 0 || buf0 <= 0 || !gInitialized) { return; }
+  let rc = 0;
+  unsafe {
+    rc = eris_wgpu_compute_dispatch(computeId, buf0, buf1, workgroups) + 0;
+  }
+  if (rc !== 0) {
+    const detail = wgpuLastError();
+    if (detail.length > 0) {
+      throw new Error(`eris_wgpu_compute_dispatch failed with code ${rc}: ${detail}`);
+    }
+    throw new Error(`eris_wgpu_compute_dispatch failed with code ${rc}`);
+  }
+}
+
+export class ComputeBuffer {
+  id: int = -1;
+  count: int = 0;
+  kind: int = 0;
+  disposed: bool = false;
+
+  constructor(id: int, count: int, kind: int) {
+    this.id = id;
+    this.count = count;
+    this.kind = kind;
+  }
+
+  setF32(idx: int, value: float64): void {
+    if (this.disposed) { return; }
+    wgpuBufferSetF32(this.id, idx, value);
+  }
+
+  getF32(idx: int): float64 {
+    if (this.disposed) { return 0.0; }
+    return wgpuBufferGetF32(this.id, idx);
+  }
+
+  setU32(idx: int, value: int): void {
+    if (this.disposed) { return; }
+    wgpuBufferSetU32(this.id, idx, value);
+  }
+
+  getU32(idx: int): int {
+    if (this.disposed) { return 0; }
+    return wgpuBufferGetU32(this.id, idx);
+  }
+
+  upload(): void {
+    if (this.disposed) { return; }
+    wgpuBufferUpload(this.id);
+  }
+
+  download(): void {
+    if (this.disposed) { return; }
+    wgpuBufferDownload(this.id);
+  }
+
+  dispose(): void {
+    if (this.disposed) { return; }
+    wgpuBufferDestroy(this.id);
+    this.id = -1;
+    this.disposed = true;
+  }
+}
+
+export function newComputeBufferF32(values: float64[]): ComputeBuffer {
+  const buf = new ComputeBuffer(wgpuBufferCreateF32(values.length), values.length, WGPU_BUFFER_F32);
+  for (let i = 0; i < values.length; i++) {
+    buf.setF32(i, values[i]);
+  }
+  buf.upload();
+  return buf;
+}
+
+export function newComputeBufferU32(values: int[]): ComputeBuffer {
+  const buf = new ComputeBuffer(wgpuBufferCreateU32(values.length), values.length, WGPU_BUFFER_U32);
+  for (let i = 0; i < values.length; i++) {
+    buf.setU32(i, values[i]);
+  }
+  buf.upload();
+  return buf;
+}
+
+export class ComputeShader {
+  id: int = -1;
+  disposed: bool = false;
+
+  constructor(id: int) {
+    this.id = id;
+  }
+
+  // Two-buffer dispatch: a -> eris_data0, b -> eris_data1.
+  dispatch2(a: ComputeBuffer, b: ComputeBuffer, workgroups: int): void {
+    if (this.disposed || a.disposed || b.disposed) { return; }
+    wgpuComputeDispatch(this.id, a.id, b.id, workgroups);
+  }
+
+  // In-place dispatch: a is bound as both eris_data0 and eris_data1.
+  dispatch1(a: ComputeBuffer, workgroups: int): void {
+    if (this.disposed || a.disposed) { return; }
+    wgpuComputeDispatch(this.id, a.id, -1, workgroups);
+  }
+
+  dispose(): void {
+    if (this.disposed) { return; }
+    wgpuComputeDestroy(this.id);
+    this.id = -1;
+    this.disposed = true;
+  }
+}
+
+export function newComputeShaderF32(wgslBody: string): ComputeShader {
+  return new ComputeShader(wgpuComputeCreateF32(wgslBody));
+}
+
+export function newComputeShaderU32(wgslBody: string): ComputeShader {
+  return new ComputeShader(wgpuComputeCreateU32(wgslBody));
 }
 
 // --- OS Window & WGPUSurface Swapchain ---

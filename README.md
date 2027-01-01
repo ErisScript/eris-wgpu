@@ -13,6 +13,7 @@ Reusable **`wgpu-native` (WebGPU)** 2D GPU rendering library for [ErisScript](ht
 - **5×4 Color Matrix (`ColorM`)** — Full affine RGBA transformation on textured quads and triangles.
 - **2D Triangle Mesh Pipeline (`DrawTriangles`)** — Indexed vertex-colored & textured triangles with `ClampToZero`, `Repeat`, and `ClampToEdge` addressing.
 - **Custom WGSL Fragment Shaders** — `newWgpuShader` with validation error scope diagnostics (`wgpuLastError`), `setVec4` (8 uniform slots), up to **4 texture slots** (`tex0..tex3`), `drawRectShader`/`4`, and `drawTrianglesShader`/`4`.
+- **Compute Shaders (v0.5.0)** — Typed GPU storage buffers (`f32`/`u32`) with CPU staging (`set*`/`upload`/`download`/`get*`), WGSL compute kernels via `newComputeShaderF32`/`U32` (`fn eris_compute(id)` over `eris_data0`/`eris_data1`), and synchronous readback — verified numerically on real GPUs up to 100,000-element dispatches.
 - **Batched WGSL Vector SDF & Bitmap Text** — Rounded rectangles, borders, circles, stroked rings, capsule anti-aliased lines, and bitmap text with strict painter Z-order flushing.
 - **Safe ErisScript API** — Consumers never need `unsafe` blocks or direct C header bindings.
 
@@ -103,7 +104,7 @@ wgpuShutdown();
 
 | Symbol | Value | Description |
 | --- | --- | --- |
-| `ERIS_WGPU_VERSION` | `"0.3.0"` | ライブラリバージョン文字列 |
+| `ERIS_WGPU_VERSION` | `"0.5.0"` | ライブラリバージョン文字列 |
 | `WGPU_BLEND_SOURCE_OVER` | `0` | 通常のアルファ合成 |
 | `WGPU_BLEND_COPY` | `1` | コピー（上書き） |
 | `WGPU_BLEND_LIGHTER` | `2` | 加算合成 |
@@ -130,6 +131,9 @@ wgpuShutdown();
 | `WGPU_EVENT_WHEEL` | `6` | ホイール (`a` = dx, `b` = dy) |
 | `WGPU_EVENT_RESIZE` | `7` | リサイズ (`a` = width, `b` = height) |
 | `WGPU_EVENT_CHAR` | `8` | 文字入力 (`a` = Unicode code point) |
+| `WGPU_BUFFER_F32` | `0` | コンピュートバッファの要素型 `f32` |
+| `WGPU_BUFFER_U32` | `1` | コンピュートバッファの要素型 `u32` |
+| `WGPU_COMPUTE_WORKGROUP_SIZE` | `64` | コンピュートディスパッチのワークグループ幅 |
 
 ### Lifecycle & Diagnostics / ライフサイクル・診断
 
@@ -170,6 +174,43 @@ wgpuShutdown();
 | `newWgpuShader(wgslBody: string): WgpuShader` | WGSL フラグメント本体からシェーダをコンパイル |
 | `WgpuShader.setVec4(slot: int, x, y, z, w): void` | uniform スロット `0..7` に `vec4<f32>` を設定 |
 | `WgpuShader.dispose(): void` | シェーダリソースを破棄 |
+
+### Compute Shaders / コンピュートシェーダ (Roadmap #34)
+
+カーネル本体は `fn eris_compute(id: u32)` を定義します。ブリッジが `@group(0)` の
+`eris_data0`（binding 0）と `eris_data1`（binding 1、`var<storage, read_write>`、
+`F32` 版は `array<f32>` / `U32` 版は `array<u32>`）と `@workgroup_size(64)` の
+`main` ラッパーを供給します。要系数が 64 の倍数でない場合は本体側で
+`arrayLength(&eris_data0)` による境界チェックが必要です。バッファは画像と同じ
+CPU ステージング方式（`set*` → `upload` → ディスパッチ → `download` → `get*`）で、
+`download` はネイティブでは同期読み戻しです。
+
+```eris
+const input = newComputeBufferF32([1.0, 2.0, 3.0, 4.0]);
+const output = new ComputeBuffer(wgpuBufferCreateF32(4), 4, WGPU_BUFFER_F32);
+const kernel = newComputeShaderF32(
+  "fn eris_compute(id: u32) {\n" +
+  "  if (id >= arrayLength(&eris_data0)) { return; }\n" +
+  "  eris_data1[id] = eris_data0[id] * 2.0;\n" +
+  "}\n");
+kernel.dispatch2(input, output, wgpuComputeWorkgroups(4));
+output.download(); // [2.0, 4.0, 6.0, 8.0]
+```
+
+| Symbol | Description |
+| --- | --- |
+| `newComputeBufferF32(values: float64[]): ComputeBuffer` | `f32` バッファを作成し初期値をアップロード |
+| `newComputeBufferU32(values: int[]): ComputeBuffer` | `u32` バッファを作成し初期値をアップロード |
+| `ComputeBuffer.setF32/getF32(idx, ...)` / `setU32/getU32` | CPU ステージングへの要素読み書き（型違いはビットキャスト） |
+| `ComputeBuffer.upload(): void` / `download(): void` | ステージング → GPU / GPU → ステージング（同期） |
+| `ComputeBuffer.dispose(): void` | バッファを破棄 |
+| `newComputeShaderF32(wgslBody: string): ComputeShader` | `f32` カーネルをコンパイル（検証エラーは例外＋`wgpuLastError`） |
+| `newComputeShaderU32(wgslBody: string): ComputeShader` | `u32` カーネルをコンパイル |
+| `ComputeShader.dispatch2(a, b, workgroups): void` | `a`→`eris_data0`、`b`→`eris_data1` でディスパッチ |
+| `ComputeShader.dispatch1(a, workgroups): void` | 同一バッファを両バインディングに使うインプレース実行 |
+| `ComputeShader.dispose(): void` | パイプラインを破棄 |
+| `wgpuComputeWorkgroups(count: int): int` | 要素数から必要なワークグループ数を計算 |
+| `wgpuBufferCreate(count, kind): int` ほか `wgpuBuffer*` / `wgpuCompute*` | 低レベル ID ベース API |
 
 ### Low-Level Texture, ColorM, Triangles, Shader & SDF API
 
@@ -223,6 +264,17 @@ eris build tests/test_wgpu.ers --release \
 LD_LIBRARY_PATH="prebuilt/linux-x86_64" /tmp/test_wgpu
 ```
 
+Compute API tests (GPU required; numerically verified against CPU results):
+
+```bash
+eris build tests/test_compute.ers --release \
+  -I native -I native/vendor \
+  -L prebuilt/linux-x86_64 \
+  --link eris_wgpu --link wgpu_native \
+  -o /tmp/test_compute
+LD_LIBRARY_PATH="prebuilt/linux-x86_64" /tmp/test_compute
+```
+
 <details>
 <summary>Optional: Rebuilding the C bridge from source</summary>
 
@@ -240,7 +292,9 @@ On Windows PowerShell:
 
 ## Web Support (WebAssembly + WebGPU / Canvas2D Fallback)
 
-`eris-wgpu` v0.4.0 runs directly in web browsers with zero code changes in callers. [`web/eris_wgpu_web.js`](web/eris_wgpu_web.js) implements all 51 `eris_wgpu_*` C FFI symbols in JavaScript using **browser WebGPU (`navigator.gpu`)** with the exact same WGSL shaders and 13 blend modes as native, and automatically falls back to a **Canvas2D / RGBA software rasterizer** when WebGPU is unavailable (older browsers or Node.js).
+`eris-wgpu` v0.4.0 runs directly in web browsers with zero code changes in callers. [`web/eris_wgpu_web.js`](web/eris_wgpu_web.js) implements all 64 `eris_wgpu_*` C FFI symbols in JavaScript using **browser WebGPU (`navigator.gpu`)** with the exact same WGSL shaders and 13 blend modes as native, and automatically falls back to a **Canvas2D / RGBA software rasterizer** when WebGPU is unavailable (older browsers or Node.js).
+
+Compute shaders (v0.5.0) run on the WebGPU backend; on the software backend compute creation fails with an explicit error (no WGSL engine). One Web difference: WebGPU buffer readback is asynchronous, so `ComputeBuffer.download()` starts the readback and staging reflects the results once the map resolves, whereas native blocks until the data is back.
 
 ```bash
 # Build examples/web_demo.ers -> web/demo.wasm
