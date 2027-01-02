@@ -47,6 +47,7 @@ import {
   eris_wgpu_window_set_size,
   eris_wgpu_window_width,
   eris_wgpu_window_height,
+  eris_wgpu_window_scale_factor,
   eris_wgpu_window_poll,
   eris_wgpu_window_event_count,
   eris_wgpu_window_event_type,
@@ -118,6 +119,10 @@ export const WGPU_EVENT_MOUSE_UP: int = 5;
 export const WGPU_EVENT_WHEEL: int = 6;
 export const WGPU_EVENT_RESIZE: int = 7;
 export const WGPU_EVENT_CHAR: int = 8;
+export const WGPU_EVENT_TOUCH_DOWN: int = 9;
+export const WGPU_EVENT_TOUCH_MOVE: int = 10;
+export const WGPU_EVENT_TOUCH_UP: int = 11;
+export const WGPU_EVENT_DROP_FILE: int = 12;
 
 let gInitialized: bool = false;
 
@@ -1251,6 +1256,33 @@ export function wgpuWindowHeight(): int {
   unsafe {
     return eris_wgpu_window_height() + 0;
   }
+}
+
+export function wgpuWindowScaleFactor(): number {
+  if (!gInitialized) { return 1.0; }
+  unsafe {
+    return eris_wgpu_window_scale_factor();
+  }
+}
+
+export struct WindowEvent {
+  kind: int;
+  a: int;
+  b: int;
+}
+
+export function wgpuWindowPollEvents(): WindowEvent[] {
+  const out: WindowEvent[] = [];
+  if (!gInitialized) { return out; }
+  const count = wgpuWindowEventCount();
+  for (let i = 0; i < count; i++) {
+    out.push({
+      kind: wgpuWindowEventType(i),
+      a: wgpuWindowEventA(i),
+      b: wgpuWindowEventB(i),
+    });
+  }
+  return out;
 }
 
 export function wgpuWindowPoll(): bool {
