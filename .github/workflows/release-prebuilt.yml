@@ -118,3 +118,167 @@ jobs:
             (Join-Path $env:RUNNER_TEMP "eris-wgpu-prebuilt-windows-x86_64.zip") `
             (Join-Path $env:RUNNER_TEMP "eris-wgpu-prebuilt-windows-x86_64.zip.sha256") `
             --clobber
+
+  package-linux-aarch64:
+    runs-on: ubuntu-24.04
+    env:
+      WGPU_VERSION: v29.0.1.1
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install aarch64 cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Resolve release tag
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Build liberis_wgpu.a (linux-aarch64)
+        run: |
+          chmod +x native/build.sh
+          CC=aarch64-linux-gnu-gcc AR=aarch64-linux-gnu-ar bash native/build.sh "$RUNNER_TEMP/stage/liberis_wgpu.a"
+
+      - name: Mirror pinned wgpu-native v29.0.1.1 runtime library (linux-aarch64)
+        run: |
+          mkdir -p "$RUNNER_TEMP/wgpu-native" "$RUNNER_TEMP/stage/webgpu"
+          curl -fSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-aarch64-release.zip" \
+            -o "$RUNNER_TEMP/wgpu.zip"
+          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu-native"
+          cp "$RUNNER_TEMP/wgpu-native/lib/libwgpu_native.so" "$RUNNER_TEMP/stage/"
+          cp native/eris_wgpu.h "$RUNNER_TEMP/stage/"
+          cp native/vendor/webgpu/*.h "$RUNNER_TEMP/stage/webgpu/"
+          cp native/vendor/webgpu/VERSION "$RUNNER_TEMP/stage/webgpu/"
+
+      - name: Pack tarball and SHA-256
+        run: |
+          tar -czf "$RUNNER_TEMP/eris-wgpu-prebuilt-linux-aarch64.tar.gz" -C "$RUNNER_TEMP/stage" .
+          (cd "$RUNNER_TEMP" && sha256sum eris-wgpu-prebuilt-linux-aarch64.tar.gz > eris-wgpu-prebuilt-linux-aarch64.tar.gz.sha256)
+
+      - name: Ensure GitHub Release exists and upload
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --title "$RELEASE_TAG" --notes "Release $RELEASE_TAG with prebuilt eris-wgpu and pinned wgpu-native $WGPU_VERSION runtime bundles."
+          fi
+          gh release upload "$RELEASE_TAG" \
+            "$RUNNER_TEMP/eris-wgpu-prebuilt-linux-aarch64.tar.gz" \
+            "$RUNNER_TEMP/eris-wgpu-prebuilt-linux-aarch64.tar.gz.sha256" \
+            --clobber
+
+  package-windows-arm64:
+    runs-on: windows-latest
+    env:
+      WGPU_VERSION: v29.0.1.1
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC (arm64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64_arm64
+
+      - name: Resolve release tag
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event.inputs.tag }}") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build eris_wgpu.lib (windows-arm64)
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          & .\native\build.ps1 -Out (Join-Path $stage "eris_wgpu.lib")
+
+      - name: Mirror pinned wgpu-native v29.0.1.1 runtime library (windows-arm64)
+        shell: pwsh
+        run: |
+          $wgpu = Join-Path $env:RUNNER_TEMP "wgpu-native"
+          $stage = Join-Path $env:RUNNER_TEMP "stage"
+          $zip = Join-Path $env:RUNNER_TEMP "wgpu.zip"
+          New-Item -ItemType Directory -Force -Path $wgpu, (Join-Path $stage "webgpu") | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/gfx-rs/wgpu-native/releases/download/$env:WGPU_VERSION/wgpu-windows-aarch64-msvc-release.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $wgpu -Force
+          Copy-Item "$wgpu\lib\wgpu_native.dll" "$stage\" -Force
+          Copy-Item "$wgpu\lib\wgpu_native.dll.lib" "$stage\" -Force
+          Copy-Item "$wgpu\lib\wgpu_native.dll.lib" "$stage\wgpu_native.lib" -Force
+          Copy-Item "native\eris_wgpu.h" "$stage\" -Force
+          Copy-Item "native\vendor\webgpu\*.h" "$stage\webgpu\" -Force
+          Copy-Item "native\vendor\webgpu\VERSION" "$stage\webgpu\" -Force
+
+      - name: Pack zip and SHA-256
+        shell: pwsh
+        run: |
+          $zipOut = Join-Path $env:RUNNER_TEMP "eris-wgpu-prebuilt-windows-arm64.zip"
+          Compress-Archive -Path "$env:RUNNER_TEMP\stage\*" -DestinationPath $zipOut -Force
+          $hash = (Get-FileHash -Path $zipOut -Algorithm SHA256).Hash.ToLower()
+          "$hash  eris-wgpu-prebuilt-windows-arm64.zip" | Out-File -FilePath "$zipOut.sha256" -Encoding ascii
+
+      - name: Ensure GitHub Release exists and upload
+        shell: pwsh
+        run: |
+          $null = gh release view $env:RELEASE_TAG 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:RELEASE_TAG --title $env:RELEASE_TAG --notes "Release $env:RELEASE_TAG with prebuilt eris-wgpu and pinned wgpu-native $env:WGPU_VERSION runtime bundles."
+          }
+          gh release upload $env:RELEASE_TAG `
+            (Join-Path $env:RUNNER_TEMP "eris-wgpu-prebuilt-windows-arm64.zip") `
+            (Join-Path $env:RUNNER_TEMP "eris-wgpu-prebuilt-windows-arm64.zip.sha256") `
+            --clobber
+
+  package-android-arm64:
+    runs-on: ubuntu-24.04
+    env:
+      WGPU_VERSION: v29.0.1.1
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Build liberis_wgpu.a (android-arm64)
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK" ]; then
+            echo "error: Android NDK not found on runner" >&2
+            exit 1
+          fi
+          NDK_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          chmod +x native/build.sh
+          CC="$NDK_BIN/aarch64-linux-android24-clang" AR="$NDK_BIN/llvm-ar" bash native/build.sh "$RUNNER_TEMP/stage/liberis_wgpu.a"
+
+      - name: Mirror pinned wgpu-native v29.0.1.1 runtime library (android-arm64)
+        run: |
+          mkdir -p "$RUNNER_TEMP/wgpu-native" "$RUNNER_TEMP/stage/webgpu"
+          curl -fSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-android-aarch64-release.zip" \
+            -o "$RUNNER_TEMP/wgpu.zip"
+          unzip -q "$RUNNER_TEMP/wgpu.zip" -d "$RUNNER_TEMP/wgpu-native"
+          cp "$RUNNER_TEMP/wgpu-native/lib/libwgpu_native.so" "$RUNNER_TEMP/stage/"
+          cp native/eris_wgpu.h "$RUNNER_TEMP/stage/"
+          cp native/vendor/webgpu/*.h "$RUNNER_TEMP/stage/webgpu/"
+          cp native/vendor/webgpu/VERSION "$RUNNER_TEMP/stage/webgpu/"
+
+      - name: Pack tarball and SHA-256
+        run: |
+          tar -czf "$RUNNER_TEMP/eris-wgpu-prebuilt-android-arm64.tar.gz" -C "$RUNNER_TEMP/stage" .
+          (cd "$RUNNER_TEMP" && sha256sum eris-wgpu-prebuilt-android-arm64.tar.gz > eris-wgpu-prebuilt-android-arm64.tar.gz.sha256)
+
+      - name: Ensure GitHub Release exists and upload
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --title "$RELEASE_TAG" --notes "Release $RELEASE_TAG with prebuilt eris-wgpu and pinned wgpu-native $WGPU_VERSION runtime bundles."
+          fi
+          gh release upload "$RELEASE_TAG" \
+            "$RUNNER_TEMP/eris-wgpu-prebuilt-android-arm64.tar.gz" \
+            "$RUNNER_TEMP/eris-wgpu-prebuilt-android-arm64.tar.gz.sha256" \
+            --clobber
