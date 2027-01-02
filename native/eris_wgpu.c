@@ -4833,3 +4833,33 @@ int32_t eris_wgpu_window_poll(void) {
 
 #endif
 
+static double g_win_scale_factor = 1.0;
+
+double eris_wgpu_window_scale_factor(void) {
+#ifdef _WIN32
+    if (g_hwnd) {
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (u32) {
+            typedef UINT (WINAPI *GetDpiForWindowFn)(HWND);
+            FARPROC raw = GetProcAddress(u32, "GetDpiForWindow");
+            if (raw) {
+                GetDpiForWindowFn fn = NULL;
+                memcpy(&fn, &raw, sizeof(fn));
+                UINT dpi = fn(g_hwnd);
+                if (dpi > 0) {
+                    g_win_scale_factor = (double)dpi / 96.0;
+                }
+            }
+        }
+    }
+#elif defined(__APPLE__)
+    if (g_nswin) {
+        double sf = MSG_FN(double)(g_nswin, mac_sel("backingScaleFactor"));
+        if (sf > 0.0) {
+            g_win_scale_factor = sf;
+        }
+    }
+#endif
+    return g_win_scale_factor > 0.0 ? g_win_scale_factor : 1.0;
+}
+

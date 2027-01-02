@@ -256,7 +256,8 @@ void eris_wgpu_mesh3d_set_light(double dx, double dy, double dz,
                                 double diffuse, double ambient);
 
 /* OS window + WGPUSurface swapchain & input event pump.
- * Event types: 1=keyDown, 2=keyUp, 3=mouseMove, 4=mouseDown, 5=mouseUp, 6=wheel, 7=resize, 8=char. */
+ * Event types: 1=keyDown, 2=keyUp, 3=mouseMove, 4=mouseDown, 5=mouseUp, 6=wheel,
+ * 7=resize, 8=char, 9=touchDown, 10=touchMove, 11=touchUp, 12=dropFile. */
 int32_t eris_wgpu_window_open(const char *title, int32_t width, int32_t height, int32_t resizable);
 void eris_wgpu_window_close(void);
 int32_t eris_wgpu_window_is_open(void);
@@ -264,6 +265,7 @@ void eris_wgpu_window_set_title(const char *title);
 void eris_wgpu_window_set_size(int32_t width, int32_t height);
 int32_t eris_wgpu_window_width(void);
 int32_t eris_wgpu_window_height(void);
+double eris_wgpu_window_scale_factor(void);
 int32_t eris_wgpu_window_poll(void);
 int32_t eris_wgpu_window_event_count(void);
 int32_t eris_wgpu_window_event_type(int32_t idx);
