@@ -3848,13 +3848,18 @@ static int configure_surface(int32_t width, int32_t height) {
 }
 
 static void release_surface_resources(void) {
-    if (g_surface) {
-        if (g_surface_configured) {
-            wgpuSurfaceUnconfigure(g_surface);
-            g_surface_configured = 0;
+    WGPUSurface surf = g_surface;
+    int configured = g_surface_configured;
+    g_surface = NULL;
+    g_surface_configured = 0;
+    if (surf) {
+        if (configured) {
+            if (g_device) {
+                wgpuDevicePoll(g_device, 1, NULL);
+            }
+            wgpuSurfaceUnconfigure(surf);
         }
-        wgpuSurfaceRelease(g_surface);
-        g_surface = NULL;
+        wgpuSurfaceRelease(surf);
     }
     release_blit_pipeline();
 }
@@ -4004,12 +4009,13 @@ int32_t eris_wgpu_surface_attach_android_window(void *native_window, int32_t wid
 
 /* Drop the swapchain and the acquired ANativeWindow reference, if any. */
 static void android_detach_window(void) {
-    release_surface_resources();
+    ANativeWindow *win = g_android_window;
+    g_android_window = NULL;
     g_android_reported_w = 0;
     g_android_reported_h = 0;
-    if (g_android_window) {
-        ANativeWindow_release(g_android_window);
-        g_android_window = NULL;
+    release_surface_resources();
+    if (win) {
+        ANativeWindow_release(win);
     }
 }
 /* Synchronous detach hook for the Android glue's APP_CMD_TERM_WINDOW handler.
